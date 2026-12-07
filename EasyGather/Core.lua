@@ -119,10 +119,18 @@ local function IsScarce(nodeName, itemID)
     return info and itemID ~= info.item and not STONES[itemID]
 end
 
+local KNOWN_NAMES = {}   -- main drop names from Data.lua, used until the game has the item cached
+for _, info in pairs(NODES) do KNOWN_NAMES[info.item] = KNOWN_NAMES[info.item] or info.itemName end
+
 local function ItemName(itemID)
     local name = C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(itemID)
     if not name and GetItemInfo then name = GetItemInfo(itemID) end
-    return Clear(name) or ("item " .. itemID)
+    name = Clear(name)
+    if not name then
+        if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, itemID) end
+        name = KNOWN_NAMES[itemID]
+    end
+    return name or ("item " .. itemID)
 end
 
 -- "12% (3 of 25)" for a node type, or nil before the first gather.
@@ -717,13 +725,50 @@ local function AHPrice(itemID)
     end
 end
 
+local function PlayerName()
+    local name, realm = Clear(UnitName("player")), Clear(GetRealmName and GetRealmName())
+    if not name then return "?" end
+    return realm and (name .. "-" .. realm) or name
+end
+
+-- The current gold per hour session. A new one starts at each login (see PLAYER_ENTERING_WORLD).
 local function Session()
     local ses = db.session
     if not ses then
-        ses = { secs = 0, gathered = 0, junk = 0, coin = 0 }
+        ses = { secs = 0, gathered = 0, junk = 0, coin = 0, start = time(), char = PlayerName() }
         db.session = ses
     end
+    ses.items, ses.zones = ses.items or {}, ses.zones or {}
+    ses.gathers, ses.start = ses.gathers or 0, ses.start or time()
     return ses
+end
+
+-- Moves the current session into the history (newest first, last 100 kept).
+local function ArchiveSession()
+    local ses = db.session
+    db.session = nil
+    if not ses or ((ses.secs or 0) < 60 and (ses.gathered or 0) + (ses.junk or 0) + (ses.coin or 0) <= 0) then return end
+    ses.ended = time()
+    table.insert(db.history, 1, ses)
+    while #db.history > 100 do table.remove(db.history) end
+end
+
+-- Gathered item counts: this session, per day (last 30 days) and all time.
+local function RecordItem(itemID, qty)
+    local ses = Session()
+    ses.items[itemID] = (ses.items[itemID] or 0) + qty
+    db.items[itemID] = (db.items[itemID] or 0) + qty
+    local day = date("%Y-%m-%d")
+    local d = db.daily[day]
+    if not d then
+        d = {}
+        db.daily[day] = d
+        local days = {}
+        for k in pairs(db.daily) do days[#days + 1] = k end
+        table.sort(days)
+        for i = 1, #days - 30 do db.daily[days[i]] = nil end
+    end
+    d[itemID] = (d[itemID] or 0) + qty
 end
 
 -- Text money in AHledger's style: 3g 43s 39c with colored letters.
@@ -813,15 +858,16 @@ local function Duration(secs)
 end
 
 local ResetGPH -- forward
+local RefreshWindow -- forward (EasyGather window)
 local segMark = Segment(function(button) if button == "RightButton" then ResetGPH() end end, function(tt)
     tt:AddLine(ACCENT .. "EasyGather" .. R .. " gold per hour")
-    tt:AddLine("Counts time you are logged in, carried over /reload and logout.", 0.8, 0.8, 0.8, true)
+    tt:AddLine("A new session starts each time you log in; /reload keeps the current one. Finished sessions are saved to history (minimap button left-click).", 0.8, 0.8, 0.8, true)
     tt:AddLine(GREY .. "Right-click: reset the session.  Minimap button right-click: hide this bar." .. R, nil, nil, nil, true)
 end)
 segMark.text:SetText(ACCENT .. "EG" .. R)
 local segRate = Segment(nil, function(tt)
     tt:AddLine("Gold per hour", 1, 1, 1)
-    tt:AddLine("Gathered + vendor loot + coin, divided by session time.", 0.8, 0.8, 0.8, true)
+    tt:AddLine("Gathered + vendor loot + coin, divided by session time. Recalculated every 60 seconds.", 0.8, 0.8, 0.8, true)
 end)
 local segGather = Segment(nil, function(tt)
     tt:AddLine("Gathered", 1, 1, 1)
@@ -867,12 +913,20 @@ local segTime = Segment(function(button) if button == "RightButton" then ResetGP
     tt:AddLine(GREY .. "Right-click: reset the session." .. R)
 end)
 
+-- Gold per hour is recalculated once a minute (TickGPH), not on every loot.
+local rateText
+local function ComputeRate()
+    local ses = Session()
+    local total = ses.gathered + ses.junk + ses.coin
+    rateText = ses.secs >= 60 and Money(total * 3600 / ses.secs) or (GREY .. "-" .. R)
+end
+
 local function UpdateGPH()
     if not gph:IsShown() then return end
     Anchor()
     local ses = Session()
-    local total = ses.gathered + ses.junk + ses.coin
-    segRate.text:SetText(GREY .. "Gold/hr " .. R .. (ses.secs >= 60 and Money(total * 3600 / ses.secs) or (GREY .. "-" .. R)))
+    if not rateText then ComputeRate() end
+    segRate.text:SetText(GREY .. "Gold/hr " .. R .. rateText)
     segGather.text:SetText(GREY .. "Gathered " .. R .. Money(ses.gathered))
     -- Overall scarce rate across every node type gathered.
     local hits, gathers = 0, 0
@@ -895,19 +949,36 @@ local function ToggleGPH()
     UpdateGPH()
 end
 
-ResetGPH = function()
-    db.session = nil
+-- Starts a new session; the old one goes into the history.
+local function NewSession()
+    ArchiveSession()
     Session()
+    ComputeRate()
     UpdateGPH()
+    if RefreshWindow then RefreshWindow() end
+end
+
+ResetGPH = function()
+    NewSession()
     Print("Gold per hour session reset.")
 end
 
-local gphTick = 0
+local anchorTick, rateTick = 0, 0
 function TickGPH(elapsed)
     local ses = Session()
     ses.secs = ses.secs + elapsed
-    gphTick = gphTick + elapsed
-    if gphTick >= 1 then gphTick = 0; UpdateGPH() end
+    ses.seen = time()
+    anchorTick, rateTick = anchorTick + elapsed, rateTick + elapsed
+    if anchorTick >= 1 then
+        anchorTick = 0
+        if gph:IsShown() then Anchor() end
+    end
+    if rateTick >= 60 then
+        rateTick = 0
+        ComputeRate()
+        UpdateGPH()
+        if RefreshWindow then RefreshWindow() end
+    end
 end
 
 local function MakeGPHFrame()
@@ -956,6 +1027,7 @@ local function CountLoot()
             if ITEMS[itemID] or kind == "GameObject" then
                 local price = AHPrice(itemID) or sell
                 if price and price > 0 then ses.gathered = ses.gathered + price * qty end
+                RecordItem(itemID, qty)
             elseif (kind == "Creature" or kind == "Vehicle") and quality and quality <= 1
                 and sell and sell > 0 then
                 ses.junk = ses.junk + sell * qty
@@ -968,8 +1040,12 @@ local function CountLoot()
         r.n = r.n + 1
         if scarceHit then r.hits = r.hits + 1 end
         db.lastNode = node
+        ses.gathers = ses.gathers + 1
+        local zone = Clear(GetRealZoneText and GetRealZoneText()) or "?"
+        ses.zones[zone] = (ses.zones[zone] or 0) + 1
     end
     UpdateGPH()
+    if RefreshWindow then RefreshWindow() end
 end
 
 local function OnMoney()
@@ -984,18 +1060,652 @@ local function OnMoney()
 end
 
 -------------------------------------------------------------------------------
+-- EasyGather window: session history, gathered items, nodes & scarce, settings
+-------------------------------------------------------------------------------
+local win
+local TABS = { "Sessions", "Gathered items", "Nodes & scarce", "Settings" }
+local ROW_H, MAX_COLS, COL_GAP = 18, 8, 8
+local rows, mapNames = {}, {}
+
+local function MapName(mapID)
+    if mapNames[mapID] == nil then
+        local info = C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(mapID)
+        mapNames[mapID] = info and Clear(info.name) or ("map " .. mapID)
+    end
+    return mapNames[mapID]
+end
+
+local function ItemLabel(itemID)
+    local icon = ItemIcon and ItemIcon(itemID)
+    local q = C_Item and C_Item.GetItemQualityByID and Num(C_Item.GetItemQualityByID(itemID))
+    local qc = q and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
+    local color = qc and qc.hex or "|cffffffff"
+    return (icon and ("|T" .. icon .. ":14:14:0:0|t ") or "") .. color .. ItemName(itemID) .. R
+end
+
+local function UnitValue(itemID)
+    return AHPrice(itemID) or Num(select(11, ItemInfo(itemID)))
+end
+
+local function SessionRate(ses)
+    local total = (ses.gathered or 0) + (ses.junk or 0) + (ses.coin or 0)
+    if (ses.secs or 0) < 60 then return nil, total end
+    return total * 3600 / ses.secs, total
+end
+
+local function TopZone(ses)
+    local zone, best = "-", 0
+    for z, n in pairs(ses.zones or {}) do if n > best then zone, best = z, n end end
+    return zone
+end
+
+local function SessionTip(ses, label)
+    return function(tt)
+        tt:AddLine(label, 1, 1, 1)
+        tt:AddLine((ses.char or "?") .. "  -  " .. Duration(ses.secs or 0), 0.8, 0.8, 0.8)
+        local rate, total = SessionRate(ses)
+        tt:AddDoubleLine("Gold/hr", rate and Money(rate) or "-", 0.8, 0.8, 0.8)
+        tt:AddDoubleLine("Total", Money(total), 0.8, 0.8, 0.8)
+        tt:AddDoubleLine("Nodes gathered", tostring(ses.gathers or 0), 0.8, 0.8, 0.8)
+        local list = {}
+        for id, c in pairs(ses.items or {}) do list[#list + 1] = { id, c } end
+        table.sort(list, function(a, b) return a[2] > b[2] end)
+        if #list > 0 then tt:AddLine("Gathered:", 1, 0.82, 0) end
+        for i = 1, math.min(8, #list) do tt:AddDoubleLine("  " .. ItemLabel(list[i][1]), "x" .. list[i][2]) end
+    end
+end
+
+-- Lays out a table: columns = { { title, width, justify }, ... }, data rows = { col1, col2, ..., tip = fn }.
+local function RenderTable(columns, data, emptyText)
+    local x = 4
+    for c = 1, MAX_COLS do
+        local fs, col = win.head[c], columns[c]
+        if col then
+            fs:ClearAllPoints()
+            fs:SetPoint("LEFT", win.headFrame, "LEFT", x, 0)
+            fs:SetWidth(col[2])
+            fs:SetJustifyH(col[3] or "LEFT")
+            fs:SetText(col[1])
+            fs:Show()
+            x = x + col[2] + COL_GAP
+        else
+            fs:Hide()
+        end
+    end
+    for i, d in ipairs(data) do
+        local r = rows[i]
+        if not r then
+            r = CreateFrame("Button", nil, win.content)
+            r:SetHeight(ROW_H)
+            r:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
+            r:SetPoint("RIGHT", win.content, "RIGHT")
+            local bg = r:CreateTexture(nil, "BACKGROUND")
+            bg:SetAllPoints()
+            bg:SetColorTexture(1, 1, 1, i % 2 == 0 and 0.04 or 0)
+            r:SetHighlightTexture("Interface/QuestFrame/UI-QuestTitleHighlight", "ADD")
+            r.cols = {}
+            for c = 1, MAX_COLS do
+                local fs = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                fs:SetWordWrap(false)
+                fs:SetHeight(ROW_H)
+                r.cols[c] = fs
+            end
+            r:SetScript("OnEnter", function(self)
+                if not self.tip then return end
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                self.tip(GameTooltip)
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            rows[i] = r
+        end
+        x = 4
+        for c = 1, MAX_COLS do
+            local fs, col = r.cols[c], columns[c]
+            if col then
+                fs:ClearAllPoints()
+                fs:SetPoint("LEFT", r, "LEFT", x, 0)
+                fs:SetWidth(col[2])
+                fs:SetJustifyH(col[3] or "LEFT")
+                fs:SetText(d[c] or "")
+                fs:Show()
+                x = x + col[2] + COL_GAP
+            else
+                fs:Hide()
+            end
+        end
+        r.tip = d.tip
+        r:Show()
+    end
+    for i = #data + 1, #rows do rows[i]:Hide() end
+    win.content:SetHeight(math.max(1, #data * ROW_H))
+    win.empty:SetText(#data == 0 and (emptyText or "Nothing here yet.") or "")
+end
+
+local function ShowSessions()
+    local cur = Session()
+    local data = {}
+    local function add(ses, label)
+        local rate = SessionRate(ses)
+        local char = ses.char and ses.char:match("^[^-]+") or "-"
+        data[#data + 1] = { label, char, Duration(ses.secs or 0), rate and Money(rate) or (GREY .. "-" .. R),
+            Money(ses.gathered), Money(ses.junk), Money(ses.coin), TopZone(ses), tip = SessionTip(ses, label) }
+    end
+    add(cur, ACCENT .. "Now" .. R .. " (since " .. date("%H:%M", cur.start) .. ")")
+    local best, bestWhen, earned = nil, nil, 0
+    for _, ses in ipairs(db.history) do
+        add(ses, date("%b %d  %H:%M", ses.start or ses.ended or 0))
+        local rate, total = SessionRate(ses)
+        earned = earned + total
+        if rate and (not best or rate > best) then best, bestWhen = rate, date("%b %d", ses.start or 0) end
+    end
+    win.summary:SetText(("Saved sessions: %d.  Earned across them: %s.  Best gold/hr: %s.\n"
+        .. GREY .. "A new session starts each time you log in; /reload keeps the current one. Hover a row for its items." .. R)
+        :format(#db.history, Money(earned), best and (Money(best) .. " (" .. bestWhen .. ")") or "-"))
+    RenderTable({ { "When", 120 }, { "Character", 90 }, { "Time", 60, "RIGHT" }, { "Gold/hr", 84, "RIGHT" },
+        { "Gathered", 78, "RIGHT" }, { "Vendor", 70, "RIGHT" }, { "Coin", 70, "RIGHT" }, { "Top zone", 110 } }, data)
+end
+
+local function ShowItems()
+    local ses, today = Session(), db.daily[date("%Y-%m-%d")] or {}
+    local legacy = db.legacy and db.legacy.gathers or {}
+    local ids, seen = {}, {}
+    for _, t in ipairs({ db.items, ses.items, today, legacy }) do
+        for id in pairs(t) do if not seen[id] then seen[id] = true; ids[#ids + 1] = id end end
+    end
+    local totals = { ses = 0, today = 0, all = 0 }
+    local data = {}
+    for _, id in ipairs(ids) do
+        local unit = UnitValue(id) or 0
+        local s, t, a, g = ses.items[id] or 0, today[id] or 0, db.items[id] or 0, legacy[id] or 0
+        totals.ses, totals.today, totals.all = totals.ses + s * unit, totals.today + t * unit, totals.all + a * unit
+        data[#data + 1] = { ItemLabel(id), s > 0 and s or "-", t > 0 and t or "-", a > 0 and a or "-",
+            g > 0 and (GREY .. g .. (g == 1 and " node" or " nodes") .. R) or "", unit > 0 and Money(unit) or (GREY .. "-" .. R),
+            a > 0 and Money(a * unit) or (GREY .. "-" .. R), sort = a * unit, sort2 = g * unit,
+            tip = function(tt)
+                tt:SetItemByID(id)
+                if g > 0 then
+                    tt:AddLine(" ")
+                    tt:AddLine(("Before 1.1: gathered from %d node%s (amount per node wasn't recorded)."):format(g, g == 1 and "" or "s"), 0.7, 0.7, 0.7, true)
+                end
+                tt:Show()
+            end }
+    end
+    table.sort(data, function(x, y)
+        if x.sort ~= y.sort then return x.sort > y.sort end
+        return x.sort2 > y.sort2
+    end)
+    local note = db.legacy
+        and ("Before 1.1: %d node gathers imported. 1.0 didn't count ore and herbs per node, so they're listed as nodes; scarce drops are in All time."):format(db.legacy.nodes)
+        or "Everything looted from ore veins and herbs. Item counts start with EasyGather 1.1."
+    win.summary:SetText(("Value at current prices - this session: %s,  today: %s,  all time: %s.\n" .. GREY .. note .. R)
+        :format(Money(totals.ses), Money(totals.today), Money(totals.all)))
+    RenderTable({ { "Item", 200 }, { "Session", 64, "RIGHT" }, { "Today", 64, "RIGHT" }, { "All time", 64, "RIGHT" },
+        { "Before 1.1", 76, "RIGHT" }, { "Price each", 84, "RIGHT" }, { "All-time value", 104, "RIGHT" } },
+        data, "No gathered items recorded yet. Go gather something!")
+end
+
+local function ShowNodes()
+    local stats = {}
+    local function S(name)
+        local st = stats[name]
+        if not st then st = { locs = 0, maps = {} }; stats[name] = st end
+        return st
+    end
+    for mapID, list in pairs(db.nodes) do
+        for _, n in ipairs(list) do
+            if NODES[n.name] then
+                local st = S(n.name)
+                st.locs = st.locs + 1
+                st.maps[mapID] = (st.maps[mapID] or 0) + 1
+            end
+        end
+    end
+    for name in pairs(db.scarce) do if NODES[name] then S(name) end end
+    local data, locTotal, hits, gathers = {}, 0, 0, 0
+    for name, st in pairs(stats) do
+        local info, r = NODES[name], db.scarce[name]
+        local bestMap, bestN = nil, 0
+        for mapID, c in pairs(st.maps) do if c > bestN then bestMap, bestN = mapID, c end end
+        local n = r and r.n or 0
+        locTotal = locTotal + st.locs
+        if r then hits, gathers = hits + r.hits, gathers + r.n end
+        data[#data + 1] = {
+            SkillColor(info.prof, info.skill) .. name .. R, info.skill, st.locs, n > 0 and n or "-",
+            n > 0 and ("|cff73bfff" .. math.floor(r.hits * 100 / n + 0.5) .. "%" .. R) or (GREY .. "-" .. R),
+            ScarceItems(name) or (GREY .. "-" .. R), bestMap and MapName(bestMap) or "-",
+            sort = n * 1000 + st.locs,
+            tip = function(tt)
+                tt:AddLine(name, 1, 1, 1)
+                tt:AddDoubleLine(info.prof .. " " .. info.skill, PriceText(info))
+                AddScarceLines(tt, name)
+                local zones = {}
+                for mapID, c in pairs(st.maps) do zones[#zones + 1] = { mapID, c } end
+                table.sort(zones, function(a, b) return a[2] > b[2] end)
+                if #zones > 0 then tt:AddLine("Saved locations:", 1, 0.82, 0) end
+                for i = 1, math.min(5, #zones) do tt:AddDoubleLine("  " .. MapName(zones[i][1]), zones[i][2]) end
+            end,
+        }
+    end
+    table.sort(data, function(x, y) return x.sort > y.sort end)
+    win.summary:SetText(("Node types: %d.  Saved locations: %d.  Overall scarce rate: %s.\n"
+        .. GREY .. "Scarce = anything besides the node's main item, not counting stones. Hover a row for details." .. R)
+        :format(#data, locTotal, gathers > 0 and (math.floor(hits * 100 / gathers + 0.5) .. "% (" .. hits .. " of " .. gathers .. ")") or "-"))
+    RenderTable({ { "Node", 170 }, { "Skill", 40, "RIGHT" }, { "Saved", 50, "RIGHT" }, { "Gathers", 56, "RIGHT" },
+        { "Scarce", 56, "RIGHT" }, { "Top finds", 190 }, { "Best zone", 112 } }, data, "No nodes recorded yet.")
+end
+
+StaticPopupDialogs["EASYGATHER_CONFIRM"] = {
+    text = "%s", button1 = YES or "Yes", button2 = NO or "No",
+    OnAccept = function(_, fn) if fn then fn() end end,
+    timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
+}
+local function Confirm(text, fn) StaticPopup_Show("EASYGATHER_CONFIRM", text, nil, fn) end
+
+local function BuildSettings(panel)
+    local checks = {}
+    local function Check(label, y, tip, get, set)
+        local ok, cb = pcall(CreateFrame, "CheckButton", nil, panel, "UICheckButtonTemplate")
+        if not ok or not cb then return end
+        cb:SetSize(26, 26)
+        cb:SetPoint("TOPLEFT", 0, y)
+        local text = cb.text or cb.Text
+        if not text then
+            text = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+            text:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+        end
+        text:SetFontObject("GameFontHighlight")
+        text:SetText(label)
+        cb:SetScript("OnClick", function(self) set(self:GetChecked() and true or false) end)
+        cb:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(label, 1, 1, 1)
+            GameTooltip:AddLine(tip, 0.8, 0.8, 0.8, true)
+            GameTooltip:Show()
+        end)
+        cb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        cb.Sync = function() cb:SetChecked(get() and true or false) end
+        checks[#checks + 1] = cb
+    end
+    local head = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    head:SetPoint("TOPLEFT", 4, 0)
+    head:SetText("Display")
+    Check("Minimap pins", -20, "Tiny red dots on the minimap for nodes you've gathered.",
+        function() return db.minimap end, function(v) db.minimap = v; dirty = true end)
+    Check("World map pins", -46, "Item icons on the world map for nodes you've gathered (same as the checkbox on the map).",
+        function() return db.worldmap end, function(v) db.worldmap = v; UpdateWorldMap() end)
+    Check("Gold per hour bar", -72, "The bar at the top of the screen (below AHledger's bar when it's installed).",
+        function() return not db.gphHidden end, function(v) db.gphHidden = not v; gph:SetShown(v); UpdateGPH() end)
+    Check("Minimap button", -98, "If you hide it, open this window again with /eg window.",
+        function() return not db.hideButton end,
+        function(v) db.hideButton = not v; if EasyGatherMinimapButton then EasyGatherMinimapButton:SetShown(v) end end)
+
+    local head2 = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    head2:SetPoint("TOPLEFT", 4, -138)
+    head2:SetText("Actions")
+    local function Btn(label, x, y, w, onClick)
+        local b = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+        b:SetSize(w, 24)
+        b:SetPoint("TOPLEFT", x, y)
+        b:SetText(label)
+        b:SetScript("OnClick", onClick)
+        return b
+    end
+    Btn("Reset session", 0, -160, 150, function() ResetGPH() end)
+    Btn("Scan AH prices", 160, -160, 150, function() SlashCmdList.EASYGATHER("scan") end)
+    Btn("Clear this zone's nodes", 0, -190, 150, function()
+        Confirm("Delete the saved nodes for this zone?", function() SlashCmdList.EASYGATHER("clear"); RefreshWindow() end)
+    end)
+    Btn("Clear all nodes", 160, -190, 150, function()
+        Confirm("Delete ALL saved nodes in every zone?", function() SlashCmdList.EASYGATHER("clear all"); RefreshWindow() end)
+    end)
+    Btn("Clear session history", 320, -190, 150, function()
+        Confirm("Delete all saved sessions?", function() wipe(db.history); RefreshWindow() end)
+    end)
+
+    local head3 = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    head3:SetPoint("TOPLEFT", 4, -232)
+    head3:SetText("Info")
+    panel.info = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    panel.info:SetPoint("TOPLEFT", 4, -252)
+    panel.info:SetWidth(700)
+    panel.info:SetJustifyH("LEFT")
+    panel.info:SetSpacing(4)
+    panel.checks = checks
+end
+
+local function ShowSettings()
+    local panel = win.settings
+    if not panel.checks then BuildSettings(panel) end
+    for _, cb in ipairs(panel.checks) do cb.Sync() end
+    local auctionator = Auctionator and Auctionator.API and Auctionator.API.v1 and true
+    local lastScan = 0
+    for _, rec in pairs(db.prices) do if rec.t and rec.t > lastScan then lastScan = rec.t end end
+    local nodes, zones = 0, 0
+    for _, list in pairs(db.nodes) do nodes = nodes + #list; if #list > 0 then zones = zones + 1 end end
+    local items = 0
+    for _ in pairs(db.items) do items = items + 1 end
+    panel.info:SetText(table.concat({
+        "Skills:  Mining " .. (skills.Mining or "-") .. ",  Herbalism " .. (skills.Herbalism or "-"),
+        "AH prices:  " .. (auctionator and "from Auctionator" or "from EasyGather scans")
+            .. (lastScan > 0 and ("  (last EasyGather scan " .. Ago(lastScan) .. ")") or ""),
+        ("Saved:  %d nodes in %d zones,  %d sessions,  %d different gathered items"):format(nodes, zones, #db.history, items),
+        GREY .. "Commands: /eg window, /eg scan, /eg list, /eg gph, /eg reset, /eg clear [all]" .. R,
+    }, "\n"))
+end
+
+-- Creates the first template that exists on this client (nil = none worked).
+local function TryCreate(kind, name, parent, ...)
+    for i = 1, select("#", ...) do
+        local ok, fr = pcall(CreateFrame, kind, name, parent, (select(i, ...)))
+        if ok and fr then return fr, (select(i, ...)) end
+    end
+end
+
+local function MakeWindow()
+    -- Same frame art as the game's own windows (portrait, title bar, inset).
+    local tmpl
+    win, tmpl = TryCreate("Frame", "EasyGatherWindow", UIParent, "ButtonFrameTemplate", "PortraitFrameTemplate")
+    if not win then
+        win = CreateFrame("Frame", "EasyGatherWindow", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+        if win.SetBackdrop then
+            win:SetBackdrop({
+                bgFile = "Interface/DialogFrame/UI-DialogBox-Background",
+                edgeFile = "Interface/DialogFrame/UI-DialogBox-Border",
+                tile = true, tileSize = 32, edgeSize = 32,
+                insets = { left = 11, right = 12, top = 12, bottom = 11 },
+            })
+        end
+        local close = CreateFrame("Button", nil, win, "UIPanelCloseButton")
+        close:SetPoint("TOPRIGHT", -4, -4)
+    end
+    win:SetSize(800, 500)
+    win:SetPoint("CENTER")
+    win:SetFrameStrata("HIGH")
+    win:SetToplevel(true)
+    win:SetClampedToScreen(true)
+    win:SetMovable(true)
+    win:EnableMouse(true)
+    win:RegisterForDrag("LeftButton")
+    win:SetScript("OnDragStart", win.StartMoving)
+    win:SetScript("OnDragStop", win.StopMovingOrSizing)
+    tinsert(UISpecialFrames, "EasyGatherWindow")   -- Escape closes it
+
+    -- title and portrait
+    if win.SetTitle then
+        win:SetTitle("EasyGather")
+    else
+        local t = win.TitleText or (win.TitleContainer and win.TitleContainer.TitleText)
+        if not t then
+            t = win:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            t:SetPoint("TOP", 0, -16)
+        end
+        t:SetText("EasyGather")
+    end
+    local portraitIcon = "Interface\\Icons\\Trade_Mining"
+    if win.SetPortraitToAsset then
+        pcall(win.SetPortraitToAsset, win, portraitIcon)
+    else
+        local p = win.portrait or win.Portrait or (win.PortraitContainer and win.PortraitContainer.portrait)
+        if p then
+            if SetPortraitToTexture then pcall(SetPortraitToTexture, p, portraitIcon) else p:SetTexture(portraitIcon) end
+        end
+    end
+
+    -- inset: the darker panel that holds the tables
+    local inset = win.Inset
+    if not inset then
+        inset = CreateFrame("Frame", nil, win, BackdropTemplateMixin and "BackdropTemplate" or nil)
+        if inset.SetBackdrop then
+            inset:SetBackdrop({ bgFile = "Interface/ChatFrame/ChatFrameBackground",
+                edgeFile = "Interface/Tooltips/UI-Tooltip-Border", edgeSize = 12,
+                insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+            inset:SetBackdropColor(0, 0, 0, 0.5)
+            inset:SetBackdropBorderColor(0.5, 0.5, 0.5, 1)
+        end
+    end
+    inset:ClearAllPoints()
+    inset:SetPoint("TOPLEFT", win, "TOPLEFT", tmpl and 4 or 14, -62)
+    inset:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", tmpl and -6 or -14, tmpl and 6 or 14)
+    win.inset = inset
+
+    win.summary = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    win.summary:SetPoint("TOPLEFT", win, "TOPLEFT", 66, -30)
+    win.summary:SetWidth(714)
+    win.summary:SetJustifyH("LEFT")
+    win.summary:SetSpacing(3)
+
+    -- tabs along the bottom edge, like the character and AH windows
+    win.tabs = {}
+    local tabTmpl
+    for i, name in ipairs(TABS) do
+        local t
+        t, tabTmpl = TryCreate("Button", "EasyGatherWindowTab" .. i, win, tabTmpl or "PanelTabButtonTemplate",
+            "CharacterFrameTabButtonTemplate")
+        if not t then win.tabs = nil; break end
+        t:SetID(i)
+        t:SetText(name)
+        if PanelTemplates_TabResize then pcall(PanelTemplates_TabResize, t, 0) end
+        if i == 1 then
+            t:SetPoint("TOPLEFT", win, "BOTTOMLEFT", 12, tmpl and 2 or 8)
+        else
+            t:SetPoint("LEFT", win.tabs[i - 1], "RIGHT", t.LeftActive and 3 or -15, 0)
+        end
+        t:SetScript("OnClick", function(self)
+            db.windowTab = self:GetID()
+            if PlaySound and SOUNDKIT and SOUNDKIT.IG_CHARACTER_INFO_TAB then PlaySound(SOUNDKIT.IG_CHARACTER_INFO_TAB) end
+            RefreshWindow()
+        end)
+        win.tabs[i] = t
+    end
+    if win.tabs then
+        win.Tabs, win.numTabs = win.tabs, #win.tabs
+        if PanelTemplates_SetNumTabs then pcall(PanelTemplates_SetNumTabs, win, #win.tabs) end
+    else
+        -- no tab template on this client: simple text tabs in the top bar instead
+        for _, k in ipairs({ "EasyGatherWindowTab1", "EasyGatherWindowTab2", "EasyGatherWindowTab3" }) do
+            if _G[k] then _G[k]:Hide() end
+        end
+        win.tabs, win.plainTabs = {}, true
+        local x = 66
+        for i, name in ipairs(TABS) do
+            local t = CreateFrame("Button", nil, win)
+            t:SetHeight(20)
+            t.text = t:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+            t.text:SetPoint("CENTER")
+            t.text:SetText(name)
+            t:SetWidth(t.text:GetStringWidth() + 20)
+            t:SetPoint("BOTTOMLEFT", inset, "TOPLEFT", x - 4, 2)
+            x = x + t:GetWidth() + 4
+            t:SetHighlightTexture("Interface/QuestFrame/UI-QuestTitleHighlight", "ADD")
+            t:SetScript("OnClick", function() db.windowTab = i; RefreshWindow() end)
+            win.tabs[i] = t
+        end
+        win.summary:SetPoint("TOPLEFT", win, "TOPLEFT", 20, -30)
+    end
+
+    -- column headers
+    win.headFrame = CreateFrame("Frame", nil, inset)
+    win.headFrame:SetPoint("TOPLEFT", inset, "TOPLEFT", 8, -6)
+    win.headFrame:SetPoint("RIGHT", inset, "RIGHT", -28, 0)
+    win.headFrame:SetHeight(20)
+    local line = win.headFrame:CreateTexture(nil, "ARTWORK")
+    line:SetPoint("BOTTOMLEFT")
+    line:SetPoint("BOTTOMRIGHT")
+    line:SetHeight(1)
+    line:SetColorTexture(1, 0.82, 0, 0.35)
+    win.head = {}
+    for c = 1, MAX_COLS do
+        local fs = win.headFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        fs:SetWordWrap(false)
+        win.head[c] = fs
+    end
+
+    win.scroll = CreateFrame("ScrollFrame", "EasyGatherWindowScroll", inset, "UIPanelScrollFrameTemplate")
+    win.scroll:SetPoint("TOPLEFT", inset, "TOPLEFT", 8, -30)
+    win.scroll:SetPoint("BOTTOMRIGHT", inset, "BOTTOMRIGHT", -28, 6)
+    win.content = CreateFrame("Frame", nil, win.scroll)
+    win.content:SetSize(740, 1)
+    win.scroll:SetScrollChild(win.content)
+    win.empty = inset:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    win.empty:SetPoint("TOP", win.scroll, "TOP", 0, -30)
+
+    win.settings = CreateFrame("Frame", nil, inset)
+    win.settings:SetPoint("TOPLEFT", inset, "TOPLEFT", 14, -12)
+    win.settings:SetPoint("BOTTOMRIGHT", inset, "BOTTOMRIGHT", -14, 10)
+    win.settings:Hide()
+
+    win:SetScript("OnShow", function()
+        if PlaySound and SOUNDKIT and SOUNDKIT.IG_CHARACTER_INFO_OPEN then PlaySound(SOUNDKIT.IG_CHARACTER_INFO_OPEN) end
+        RefreshWindow()
+    end)
+    win:SetScript("OnHide", function()
+        if PlaySound and SOUNDKIT and SOUNDKIT.IG_CHARACTER_INFO_CLOSE then PlaySound(SOUNDKIT.IG_CHARACTER_INFO_CLOSE) end
+    end)
+    win:Hide()
+end
+
+RefreshWindow = function()
+    if not (win and win:IsShown()) then return end
+    local tab = db.windowTab or 1
+    if win.plainTabs then
+        for i, t in ipairs(win.tabs) do
+            t.text:SetFontObject(i == tab and "GameFontNormal" or "GameFontHighlight")
+        end
+    elseif PanelTemplates_SetTab then
+        pcall(PanelTemplates_SetTab, win, tab)
+    end
+    local table_view = tab ~= 4
+    win.headFrame:SetShown(table_view)
+    win.scroll:SetShown(table_view)
+    win.empty:SetShown(table_view)
+    win.settings:SetShown(not table_view)
+    if tab == 1 then ShowSessions()
+    elseif tab == 2 then ShowItems()
+    elseif tab == 3 then ShowNodes()
+    else
+        win.summary:SetText("Display options, maintenance and info.\n"
+            .. GREY .. "Changes apply right away and are saved for all your characters." .. R)
+        ShowSettings()
+    end
+end
+
+local function ToggleWindow()
+    if not win then MakeWindow() end
+    win:SetShown(not win:IsShown())
+end
+
+-------------------------------------------------------------------------------
+-- What's new: shown once per feature release to players updating from an older version
+-------------------------------------------------------------------------------
+local NEWS_VERSION = "1.1"
+local NEWS = {
+    "|cffffd100EasyGather window|r - left-click the minimap button (or type /eg window). Four tabs: Sessions, Gathered items, Nodes & scarce and Settings.",
+    "|cffffd100Session history|r - a new gold per hour session starts each time you log in (/reload keeps the current one). Finished sessions are saved, so you can compare your runs.",
+    "|cffffd100Steadier gold per hour|r - the Gold/hr number is now recalculated once a minute instead of every second.",
+    "|cffffd100Gathered items|r - everything you gather, counted for this session, today and all time, with its value at current prices. Your 1.0 history was imported.",
+    "|cffffd100Settings tab|r - turn pins, the gold bar and the minimap button on or off, reset the session and clear saved data. The pins toggle moved here from the minimap button; right-click still shows or hides the gold bar.",
+}
+local news
+
+local function ShowNews()
+    if not news then
+        news = TryCreate("Frame", "EasyGatherNews", UIParent, "ButtonFrameTemplate", "BasicFrameTemplateWithInset")
+        if not news then
+            news = CreateFrame("Frame", "EasyGatherNews", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+            if news.SetBackdrop then
+                news:SetBackdrop({
+                    bgFile = "Interface/DialogFrame/UI-DialogBox-Background",
+                    edgeFile = "Interface/DialogFrame/UI-DialogBox-Border",
+                    tile = true, tileSize = 32, edgeSize = 32,
+                    insets = { left = 11, right = 12, top = 12, bottom = 11 },
+                })
+            end
+            local close = CreateFrame("Button", nil, news, "UIPanelCloseButton")
+            close:SetPoint("TOPRIGHT", -4, -4)
+        end
+        news:SetSize(460, 430)
+        news:SetPoint("CENTER", 0, 60)
+        news:SetFrameStrata("DIALOG")
+        news:SetToplevel(true)
+        news:SetClampedToScreen(true)
+        news:SetMovable(true)
+        news:EnableMouse(true)
+        news:RegisterForDrag("LeftButton")
+        news:SetScript("OnDragStart", news.StartMoving)
+        news:SetScript("OnDragStop", news.StopMovingOrSizing)
+        tinsert(UISpecialFrames, "EasyGatherNews")
+
+        local title = "EasyGather " .. NEWS_VERSION
+        if news.SetTitle then
+            news:SetTitle(title)
+        else
+            local t = news.TitleText or (news.TitleContainer and news.TitleContainer.TitleText)
+            if not t then
+                t = news:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                t:SetPoint("TOP", 0, -16)
+            end
+            t:SetText(title)
+        end
+        local icon = "Interface\\Icons\\Trade_Mining"
+        if news.SetPortraitToAsset then
+            pcall(news.SetPortraitToAsset, news, icon)
+        else
+            local pt = news.portrait or news.Portrait or (news.PortraitContainer and news.PortraitContainer.portrait)
+            if pt then
+                if SetPortraitToTexture then pcall(SetPortraitToTexture, pt, icon) else pt:SetTexture(icon) end
+            end
+        end
+
+        local head = news:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+        head:SetPoint("TOPLEFT", 70, -32)
+        head:SetText("What's new")
+        local y = -72
+        for _, line in ipairs(NEWS) do
+            local fs = news:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+            fs:SetPoint("TOPLEFT", 22, y)
+            fs:SetWidth(416)
+            fs:SetJustifyH("LEFT")
+            fs:SetSpacing(2)
+            fs:SetText(line)
+            y = y - fs:GetStringHeight() - 10
+        end
+
+        local open = CreateFrame("Button", nil, news, "UIPanelButtonTemplate")
+        open:SetSize(150, 24)
+        open:SetPoint("BOTTOMRIGHT", news, "BOTTOM", -6, 14)
+        open:SetText("Open EasyGather")
+        open:SetScript("OnClick", function()
+            news:Hide()
+            if not (win and win:IsShown()) then ToggleWindow() end
+        end)
+        local ok = CreateFrame("Button", nil, news, "UIPanelButtonTemplate")
+        ok:SetSize(150, 24)
+        ok:SetPoint("BOTTOMLEFT", news, "BOTTOM", 6, 14)
+        ok:SetText("Got it")
+        ok:SetScript("OnClick", function() news:Hide() end)
+
+        news:SetScript("OnHide", function() db.newsSeen = NEWS_VERSION end)
+    end
+    news:Show()
+end
+
+-------------------------------------------------------------------------------
 -- Events
 -------------------------------------------------------------------------------
 local f = CreateFrame("Frame")
 local pendingCasts = {}
+local sessionChecked = false
+local itemDataAt   -- when item data last arrived (window refresh pending)
 
 -- Registered through pcall: a client that lacks an event (e.g. the legacy AH
 -- events on a modern client) throws an error, which would stop the whole file.
 for _, e in ipairs({
-    "ADDON_LOADED", "PLAYER_LOGIN", "SKILL_LINES_CHANGED", "CHAT_MSG_SKILL",
+    "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "SKILL_LINES_CHANGED", "CHAT_MSG_SKILL",
     "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED", "UNIT_SPELLCAST_FAILED",
     "UI_ERROR_MESSAGE", "AUCTION_HOUSE_SHOW",
     "LOOT_READY", "LOOT_OPENED", "LOOT_CLOSED", "PLAYER_MONEY",
+    "GET_ITEM_INFO_RECEIVED", "ITEM_DATA_LOAD_RESULT",
     "AUCTION_ITEM_LIST_UPDATE",                                       -- legacy AH
     "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED", -- modern AH
 }) do
@@ -1075,7 +1785,7 @@ local function MakeMinimapButton()
         if button == "RightButton" then
             if IsShiftKeyDown() then ListZone() else ToggleGPH() end
         else
-            TogglePins()
+            ToggleWindow()
         end
     end)
     b:SetScript("OnEnter", function(self)
@@ -1085,7 +1795,7 @@ local function MakeMinimapButton()
         GameTooltip:AddLine(("Nodes saved: %d (%d in this zone)"):format(total, zone), 1, 1, 1)
         GameTooltip:AddLine("Pins: " .. ((db.minimap or db.worldmap) and "|cff40ff40on|r" or "|cffff4040off|r"), 1, 1, 1)
         GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Left-click: toggle node pins", 0.8, 0.8, 0.8)
+        GameTooltip:AddLine("Left-click: open the EasyGather window", 0.8, 0.8, 0.8)
         GameTooltip:AddLine("Right-click: show/hide gold per hour", 0.8, 0.8, 0.8)
         GameTooltip:AddLine("Shift-right-click: list nodes in this zone", 0.8, 0.8, 0.8)
         GameTooltip:AddLine("Drag: move this button", 0.8, 0.8, 0.8)
@@ -1098,11 +1808,31 @@ end
 f:SetScript("OnEvent", function(_, event, ...)
     if event == "ADDON_LOADED" then
         if ... ~= ADDON then return end
+        local updating = EasyGatherDB ~= nil and EasyGatherDB.nodes ~= nil
         EasyGatherDB = EasyGatherDB or {}
         db = EasyGatherDB
+        if not updating then db.newsSeen = NEWS_VERSION end
         db.nodes = db.nodes or {}
         db.prices = db.prices or {}
         db.scarce = db.scarce or {}
+        db.history = db.history or {}
+        db.items = db.items or {}
+        db.daily = db.daily or {}
+        if not db.legacyImported then
+            -- 1.0 kept gathers per node type and exact scarce-drop counts, but not how
+            -- much ore or herb each gather gave. Bring in what is exact, once.
+            local legacy = { gathers = {}, nodes = 0, t = time() }
+            for name, r in pairs(db.scarce) do
+                local info = NODES[name]
+                if info and (r.n or 0) > 0 then
+                    legacy.gathers[info.item] = (legacy.gathers[info.item] or 0) + r.n
+                    legacy.nodes = legacy.nodes + r.n
+                end
+                for id, c in pairs(r.items or {}) do db.items[id] = (db.items[id] or 0) + c end
+            end
+            if legacy.nodes > 0 then db.legacy = legacy end
+            db.legacyImported = true
+        end
         db.recent, db.ring, db.ringInset = nil, nil, nil   -- old ring text settings
         if db.minimap == nil then db.minimap = true end
         if db.worldmap == nil then db.worldmap = true end
@@ -1113,12 +1843,29 @@ f:SetScript("OnEvent", function(_, event, ...)
         MakeGPHFrame()
         lastMoney = Num(GetMoney())
         Print("loaded. Type /eg for commands.")
+        if db.newsSeen ~= NEWS_VERSION and C_Timer and C_Timer.After then
+            C_Timer.After(4, function() pcall(ShowNews) end)
+        end
         if WorldMapFrame then
             WorldMapFrame:HookScript("OnShow", function()
                 pcall(MakeMapToggle)
                 UpdateWorldMap()
             end)
         end
+
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        -- A real login starts a new session; /reload and zoning keep the current one.
+        if sessionChecked then return end
+        sessionChecked = true
+        local isLogin, isReload = ...
+        local fresh
+        if type(isLogin) == "boolean" then
+            fresh = isLogin and not isReload
+        else   -- older clients: a reload is back within seconds, a login is not
+            fresh = time() - (db.session and db.session.seen or 0) > 120
+        end
+        if db.session and db.session.char ~= PlayerName() then fresh = true end
+        if fresh then NewSession() end
 
     elseif event == "SKILL_LINES_CHANGED" or event == "CHAT_MSG_SKILL" then
         pcall(UpdateSkills)
@@ -1169,6 +1916,9 @@ f:SetScript("OnEvent", function(_, event, ...)
     elseif event == "LOOT_CLOSED" then
         lootCounted, lootOpen, lootClosedAt = false, false, GetTime()
 
+    elseif event == "GET_ITEM_INFO_RECEIVED" or event == "ITEM_DATA_LOAD_RESULT" then
+        if EasyGatherWindow and EasyGatherWindow:IsShown() then itemDataAt = GetTime() end
+
     elseif event == "PLAYER_MONEY" then
         pcall(OnMoney)
 
@@ -1194,6 +1944,10 @@ f:SetScript("OnUpdate", function(_, elapsed)
     if acc < 0.05 or not db then return end
     TickGPH(acc)
     acc = 0
+    if itemDataAt and GetTime() - itemDataAt > 0.3 then
+        itemDataAt = nil
+        if RefreshWindow then RefreshWindow() end
+    end
     UpdateMinimap()
     if WorldMapFrame and WorldMapFrame:IsShown() then
         local canvas = MapCanvas()
@@ -1231,6 +1985,12 @@ SlashCmdList.EASYGATHER = function(msg)
     elseif cmd == "reset" then
         ResetGPH()
 
+    elseif cmd == "window" or cmd == "open" or cmd == "history" or cmd == "options" then
+        ToggleWindow()
+
+    elseif cmd == "news" or cmd == "whatsnew" then
+        ShowNews()
+
     elseif cmd == "debug" then
         ns.debug = not ns.debug
         ns.SetDebug(ns.debug)
@@ -1253,9 +2013,12 @@ SlashCmdList.EASYGATHER = function(msg)
             Print("Saved nodes for this zone cleared.")
         end
         dirty = true; UpdateWorldMap()
+        if RefreshWindow then RefreshWindow() end
 
     else
         Print("commands:")
+        print("  /eg window  - history, gathered items, nodes and settings")
+        print("  /eg news  - what's new in this version")
         print("  /eg scan  - scan AH prices for ores/herbs (AH must be open)")
         print("  /eg list  - nodes saved in this zone")
         print("  /eg minimap | map  - toggle pins")
@@ -1263,6 +2026,6 @@ SlashCmdList.EASYGATHER = function(msg)
         print("  /eg reset  - start a new gold per hour session")
         print("  /eg button  - show/hide the minimap button")
         print("  /eg clear [all]  - clear this zone (or everything)")
-        print("  Minimap button: left-click pins, right-click gold bar, shift-right-click zone list")
+        print("  Minimap button: left-click window, right-click gold bar, shift-right-click zone list")
     end
 end

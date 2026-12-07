@@ -21,8 +21,16 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 **Gold per hour bar**
 - A slim bar at the top of the screen showing **Gold/hr**, **Gathered** (ore and herbs at AH price), **Scarce** rate, **Vendor** (grey and white mob drops at vendor price), **Coin** looted, and session **Time**.
 - Hover the Scarce section for your top 5 node types by scarce rate.
-- Only counts time you're logged in. The session carries over `/reload` and logouts until you reset it.
+- A new session starts each time you log in (`/reload` keeps the current one), and finished sessions are saved to your history.
+- Gold/hr is recalculated once a minute, so the number stays steady.
 - If you use **AHledger**, the bar attaches right below AHledger's bar and moves with it.
+
+**EasyGather window** (new in 1.1)
+- Left-click the minimap button or type `/eg window`. Four tabs:
+- **Sessions:** your current session and every past one, with time, gold/hr, gathered, vendor and coin earnings and your top zone. Hover a session to see what you gathered.
+- **Gathered items:** everything you've gathered, counted for this session, today and all time, with its value at current prices.
+- **Nodes & scarce:** every node type with its skill, saved locations, gathers, scarce rate, top finds and best zone.
+- **Settings:** turn minimap pins, world map pins, the gold bar and the minimap button on or off; reset the session, scan AH prices and clear saved nodes or history.
 
 **AH prices**
 - Uses **Auctionator** prices when Auctionator is installed.
@@ -33,6 +41,7 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 | Command | What it does |
 |---|---|
 | `/eg` | List all commands |
+| `/eg window` | Open the EasyGather window |
 | `/eg scan` | Scan AH prices for ore and herbs (Auction House must be open) |
 | `/eg list` | List the nodes saved in your current zone |
 | `/eg minimap` | Show or hide minimap pins |
@@ -40,9 +49,10 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 | `/eg gph` | Show or hide the gold per hour bar |
 | `/eg reset` | Start a new gold per hour session |
 | `/eg button` | Show or hide the minimap button |
+| `/eg news` | Show what's new in this version |
 | `/eg clear` / `/eg clear all` | Delete saved nodes for this zone / everywhere |
 
-**Minimap button:** left-click toggles pins, right-click shows or hides the gold per hour bar, shift-right-click lists this zone's nodes. Drag it to move it.
+**Minimap button:** left-click opens the EasyGather window, right-click shows or hides the gold per hour bar, shift-right-click lists this zone's nodes. Drag it to move it.
 
 ## Good to know
 

@@ -32,8 +32,17 @@ and tracks what your gathering earns. Everything is information; it never gather
 - A slim bar at the top of the screen: **Gold/hr**, **Gathered** (ore and herbs at AH price), overall **Scarce**
   rate, **Vendor** (grey and white mob drops at vendor price), **Coin** looted and session **Time**.
 - Hover Scarce for your top 5 node types by scarce rate. Right-click EG or Time to reset the session.
-- Counts only time you're logged in and carries over `/reload` and logouts.
+- A new session starts at each login (`/reload` keeps it); finished sessions are saved to history.
+- Gold/hr is recalculated once a minute.
 - With **AHledger** installed it sits right below AHledger's bar and moves with it.
+
+### EasyGather window
+- Left-click the minimap button or `/eg window`. Tabs: **Sessions** (current and past sessions with gold/hr,
+  earnings and top zone), **Gathered items** (this session, today, all time, with value), **Nodes & scarce**
+  (skill, saved locations, gathers, scarce rate, best zone) and **Settings** (pin, bar and button toggles,
+  reset and clear tools).
+- Updating from 1.0 imports what 1.0 saved: gathers per node type and exact scarce-drop counts.
+- A one-time "What's new" popup appears after an update; `/eg news` shows it again.
 
 ### AH prices
 - Uses **Auctionator** prices when Auctionator is installed.
@@ -44,15 +53,17 @@ and tracks what your gathering earns. Everything is information; it never gather
 | Command | What it does |
 |---|---|
 | `/eg` | List all commands |
+| `/eg window` | Open the EasyGather window |
 | `/eg scan` | Scan AH prices for ore and herbs (Auction House must be open) |
 | `/eg list` | Nodes saved in your current zone |
 | `/eg minimap` / `/eg map` | Show or hide minimap / world map pins |
 | `/eg gph` | Show or hide the gold per hour bar |
 | `/eg reset` | Start a new gold per hour session |
 | `/eg button` | Show or hide the minimap button |
+| `/eg news` | Show what's new in this version |
 | `/eg clear` / `/eg clear all` | Delete saved nodes for this zone / everywhere |
 
-**Minimap button:** left-click toggles pins, right-click shows or hides the gold per hour bar, shift-right-click
+**Minimap button:** left-click opens the EasyGather window, right-click shows or hides the gold per hour bar, shift-right-click
 lists this zone's nodes. Drag to move.
 
 ## Good to know
@@ -64,8 +75,8 @@ lists this zone's nodes. Drag to move.
 Push a version tag and GitHub Actions packages the addon (see `.pkgmeta`) and publishes it:
 
 ```
-git tag -a v1.0.0 -m "EasyGather 1.0.0"
-git push origin v1.0.0
+git tag -a v1.1.0 -m "EasyGather 1.1.0"
+git push origin v1.1.0
 ```
 
 The CurseForge upload needs the `CF_API_KEY` repository secret and `## X-Curse-Project-ID` in `EasyGather/EasyGather.toc`.
