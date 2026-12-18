@@ -1070,10 +1070,15 @@ local function Session()
 end
 
 -- Moves the current session into the history (newest first, last 100 kept).
+-- True when a session gathered nothing (only mob loot, coin, or nothing at all).
+local function NothingGathered(ses)
+    return (ses.gathered or 0) <= 0 and (ses.gathers or 0) == 0 and next(ses.items or {}) == nil
+end
+
 local function ArchiveSession()
     local ses = db.session
     db.session = nil
-    if not ses or ((ses.secs or 0) < 60 and (ses.gathered or 0) + (ses.junk or 0) + (ses.coin or 0) <= 0) then return end
+    if not ses or NothingGathered(ses) then return end
     ses.ended = time()
     table.insert(db.history, 1, ses)
     while #db.history > 100 do table.remove(db.history) end
@@ -1187,7 +1192,7 @@ local ResetGPH -- forward
 local RefreshWindow -- forward (EasyGather window)
 local segMark = Segment(function(button) if button == "RightButton" then ResetGPH() end end, function(tt)
     tt:AddLine(ACCENT .. "EasyGather" .. R .. " gold per hour")
-    tt:AddLine("A new session starts each time you log in; /reload keeps the current one. Finished sessions are saved to history (minimap button left-click).", 0.8, 0.8, 0.8, true)
+    tt:AddLine("A new session starts each time you log in; /reload keeps the current one. Finished sessions where you gathered something are saved to history (minimap button left-click).", 0.8, 0.8, 0.8, true)
     tt:AddLine(GREY .. "Right-click: reset the session.  Minimap button right-click: hide this bar." .. R, nil, nil, nil, true)
 end)
 segMark.text:SetText(ACCENT .. "EG" .. R)
@@ -2077,10 +2082,18 @@ local function MakeMinimapButton()
     b:SetFrameLevel(Minimap:GetFrameLevel() + 8)
     b:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
 
+    -- The EasyGather logo, without its square frame, cut round to fit the ring.
     local icon = b:CreateTexture(nil, "BACKGROUND")
-    icon:SetTexture("Interface\\Icons\\Trade_Mining")
-    icon:SetSize(20, 20)
-    icon:SetPoint("TOPLEFT", 7, -5)
+    icon:SetTexture("Interface\\AddOns\\EasyGather\\Media\\EasyGatherIcon")
+    icon:SetTexCoord(0.09, 0.91, 0.09, 0.91)
+    icon:SetSize(21, 21)
+    icon:SetPoint("TOPLEFT", 6, -5)
+    if b.CreateMaskTexture then
+        local mask = b:CreateMaskTexture()
+        mask:SetTexture(MASK, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+        mask:SetAllPoints(icon)
+        icon:AddMaskTexture(mask)
+    end
     local border = b:CreateTexture(nil, "OVERLAY")
     border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
     border:SetSize(53, 53)
@@ -2144,6 +2157,12 @@ f:SetScript("OnEvent", function(_, event, ...)
         db.items = db.items or {}
         db.daily = db.daily or {}
         db.hiddenItems = db.hiddenItems or {}
+        for i = #db.history, 1, -1 do   -- drop saved sessions where nothing was gathered
+            local h = db.history[i]
+            if (h.gathered or 0) <= 0 and (h.gathers or 0) == 0 and next(h.items or {}) == nil then
+                table.remove(db.history, i)
+            end
+        end
         if not db.legacyImported then
             -- 1.0 kept gathers per node type and exact scarce-drop counts, but not how
             -- much ore or herb each gather gave. Bring in what is exact, once.

@@ -21,7 +21,7 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 **Gold per hour bar**
 - A slim bar at the top of the screen showing **Gold/hr**, **Gathered** (ore and herbs at AH price), **Scarce** rate, **Vendor** (grey and white mob drops at vendor price), **Coin** looted, and session **Time**.
 - Hover the Scarce section for your top 5 node types by scarce rate.
-- A new session starts each time you log in (`/reload` keeps the current one), and finished sessions are saved to your history.
+- A new session starts each time you log in (`/reload` keeps the current one), and finished sessions where you gathered something are saved to your history.
 - Gold/hr is recalculated once a minute, so the number stays steady.
 - If you use **AHledger**, the bar attaches right below AHledger's bar and moves with it.
 

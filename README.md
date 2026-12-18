@@ -34,7 +34,8 @@ and tracks what your gathering earns. Everything is information; it never gather
 - A slim bar at the top of the screen: **Gold/hr**, **Gathered** (ore and herbs at AH price), overall **Scarce**
   rate, **Vendor** (grey and white mob drops at vendor price), **Coin** looted and session **Time**.
 - Hover Scarce for your top 5 node types by scarce rate. Right-click EG or Time to reset the session.
-- A new session starts at each login (`/reload` keeps it); finished sessions are saved to history.
+- A new session starts at each login (`/reload` keeps it); finished sessions where you gathered something are saved
+  to history.
 - Gold/hr is recalculated once a minute.
 - With **AHledger** installed it sits right below AHledger's bar and moves with it.
 
@@ -79,8 +80,8 @@ lists this zone's nodes. Drag to move.
 Push a version tag and GitHub Actions packages the addon (see `.pkgmeta`) and publishes it:
 
 ```
-git tag -a v1.2.0 -m "EasyGather 1.2.0"
-git push origin v1.2.0
+git tag -a v1.2.1 -m "EasyGather 1.2.1"
+git push origin v1.2.1
 ```
 
 The CurseForge upload needs the `CF_API_KEY` repository secret and `## X-Curse-Project-ID` in `EasyGather/EasyGather.toc`.
