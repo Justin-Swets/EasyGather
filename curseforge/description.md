@@ -37,6 +37,7 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 - **Session routes:** EasyGather records the path you ride while gathering. Click a session to see it on the world map, from your first gather (green) to your last (red).
 - **Plan Route:** a loop through the node types you've ticked in the map filter, numbered from the node closest to you.
 - **Optimized Route:** a general path through the best areas of the map. Nodes that aren't worth a stop at your average gold/hr are greyed out and listed, so you know what to ride past. It uses your measured mount speed and how much each node type gives you.
+- The optimized loop learns your zones as you ride: it follows your usual paths and stays away from water and places you've fought. Choose a Short, Medium or Long loop, click a stop to avoid that area, and use **Mark blocked** to paint mountains or anything you can't cross.
 - Node tooltips say whether a node is worth stopping for at your gold/hr.
 - Both features can be turned off in Settings.
 

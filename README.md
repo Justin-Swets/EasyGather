@@ -54,6 +54,9 @@ and tracks what your gathering earns. Everything is information; it never gather
 - **Optimized Route** (map panel, or shift-click a zone): groups worth-it nodes into hotspots and draws one smooth
   loop. A node is worth a stop when its value (AH price x measured yield) beats your average gold/hr over ~14 seconds
   of stop and detour; others are greyed out, listed in the banner and marked in tooltips.
+- The optimized loop has 8, 12 or 16 stops (**Length** button) and follows ground EasyGather has learned from your
+  riding (a 50x50 grid per zone of where you ride, swim and fight), avoiding water and fights. Click a stop to avoid
+  that area; **Mark blocked** lets you paint mountains and other ground you can't cross. Both are saved per zone.
 - Recording and planning can each be turned off in Settings.
 
 ### AH prices

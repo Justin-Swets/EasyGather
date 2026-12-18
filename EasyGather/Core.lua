@@ -2122,8 +2122,9 @@ end
 -------------------------------------------------------------------------------
 -- What's new: shown once per feature release to players updating from an older version
 -------------------------------------------------------------------------------
-local NEWS_VERSION = "1.3"
+local NEWS_VERSION = "1.3.1"
 local NEWS = {
+    "|cffffd100Smarter Optimized Route|r - a general loop through the best areas that follows the ground you ride and avoids water and fights. Pick Short, Medium or Long, click a stop to avoid that area, and use Mark blocked to paint mountains you can't cross.",
     "|cffffd100Session routes|r - EasyGather now records the path you ride while gathering. Click a session on the Sessions tab to see its route on the world map, from the first gather (green) to the last (red).",
     "|cffffd100Routes tab|r - pick a zone and EasyGather plans a loop through your saved nodes there (using your map filter), numbered from the node closest to you. Right-click a zone for your best recorded route there.",
     "|cffffd100Gold bar statistics|r - hover any section of the bar for details; left-click EG to open your session history.",
