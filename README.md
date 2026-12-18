@@ -33,7 +33,7 @@ and tracks what your gathering earns. Everything is information; it never gather
 ### Gold per hour bar
 - A slim bar at the top of the screen: **Gold/hr**, **Gathered** (ore and herbs at AH price), overall **Scarce**
   rate, **Vendor** (grey and white mob drops at vendor price), **Coin** looted and session **Time**.
-- Hover Scarce for your top 5 node types by scarce rate. Right-click EG or Time to reset the session.
+- Hover any section for its statistics. Left-click EG to open session history; right-click EG or Time to reset.
 - A new session starts at each login (`/reload` keeps it); finished sessions where you gathered something are saved
   to history.
 - Gold/hr is recalculated once a minute.
@@ -41,11 +41,20 @@ and tracks what your gathering earns. Everything is information; it never gather
 
 ### EasyGather window
 - Left-click the minimap button or `/eg window`. Tabs: **Sessions** (current and past sessions with gold/hr,
-  earnings and top zone), **Gathered items** (this session, today, all time, with value), **Nodes & scarce**
-  (skill, saved locations, gathers, scarce rate, best zone) and **Settings** (pin, bar and button toggles,
+  earnings and top zone; click one for its route), **Gathered items** (this session, today, all time, with value), **Nodes & scarce**
+  (skill, saved locations, gathers, scarce rate, best zone), **Routes** and **Settings** (pin, bar and button toggles,
   reset and clear tools).
 - Updating from 1.0 imports what 1.0 saved: gathers per node type and exact scarce-drop counts.
 - A one-time "What's new" popup appears after an update; `/eg news` shows it again.
+
+### Routes
+- The path you ride is recorded per session (one point every ~30 yards; only the main zone is kept when the session
+  ends). Click a session to see it on the world map. Code: `EasyGather/Routes.lua`.
+- **Plan Route** (map filter panel, or click a zone on the Routes tab): a loop through the ticked node types.
+- **Optimized Route** (map panel, or shift-click a zone): groups worth-it nodes into hotspots and draws one smooth
+  loop. A node is worth a stop when its value (AH price x measured yield) beats your average gold/hr over ~14 seconds
+  of stop and detour; others are greyed out, listed in the banner and marked in tooltips.
+- Recording and planning can each be turned off in Settings.
 
 ### AH prices
 - Uses **Auctionator** prices when Auctionator is installed.
@@ -80,8 +89,8 @@ lists this zone's nodes. Drag to move.
 Push a version tag and GitHub Actions packages the addon (see `.pkgmeta`) and publishes it:
 
 ```
-git tag -a v1.2.1 -m "EasyGather 1.2.1"
-git push origin v1.2.1
+git tag -a v1.3.0 -m "EasyGather 1.3.0"
+git push origin v1.3.0
 ```
 
 The CurseForge upload needs the `CF_API_KEY` repository secret and `## X-Curse-Project-ID` in `EasyGather/EasyGather.toc`.

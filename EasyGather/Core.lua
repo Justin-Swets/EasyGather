@@ -164,6 +164,10 @@ local function ScarceItems(nodeName)
 end
 
 local function AddScarceLines(tt, nodeName)
+    if ns.WorthText then
+        local ok, worth = pcall(ns.WorthText, nodeName)
+        if ok and worth then tt:AddLine(worth, nil, nil, nil, true) end
+    end
     local text = ScarceText(nodeName)
     if not text then return end
     tt:AddLine("Scarce drops: " .. text, 0.45, 0.75, 1)
@@ -366,6 +370,7 @@ local TickGPH        -- forward
 local function RecordNode(name, gathered)
     local mapID, x, y, wn, ww, inst = PlayerPos()
     if not mapID then return end
+    if gathered and ns.RouteGather and db.routeRecord ~= false then pcall(ns.RouteGather, name, mapID, x, y) end
     local list = db.nodes[mapID]
     if not list then list = {}; db.nodes[mapID] = list end
 
@@ -413,6 +418,21 @@ local function NodeShown(name)
 end
 
 local MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
+local LOGO = "Interface\\AddOns\\EasyGather\\Media\\EasyGatherIcon"
+
+-- Puts the EasyGather logo (without its square frame) in a window's round portrait.
+local function SetLogoPortrait(frame)
+    local p = frame.portrait or frame.Portrait or (frame.PortraitContainer and frame.PortraitContainer.portrait)
+    if not p then return end
+    p:SetTexture(LOGO)
+    p:SetTexCoord(0.09, 0.91, 0.09, 0.91)
+    if p.GetNumMaskTextures and p:GetNumMaskTextures() == 0 and frame.CreateMaskTexture then
+        local m = frame:CreateMaskTexture()
+        m:SetTexture(MASK, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+        m:SetAllPoints(p)
+        p:AddMaskTexture(m)
+    end
+end
 local function RoundTex(tex, parent, size)
     tex:SetSize(size, size)
     tex:SetPoint("CENTER")
@@ -553,6 +573,9 @@ local function DrawWorldMap()
         p.node = n
         p.tex:SetTexture(Icon(n.name))
         p.x:SetShown(not CanGather(NODES[n.name]))
+        local skip = ns.RouteSkip and ns.RouteSkip(n)
+        p.tex:SetDesaturated(skip and true or false)
+        p:SetAlpha(skip and 0.4 or 1)
         p:ClearAllPoints()
         p:SetPoint("CENTER", canvas, "TOPLEFT", n.x * w, -n.y * h)
         p:Show()
@@ -639,7 +662,7 @@ end
 local function MakeFilterPanel(button)
     BuildFilterGroups()
     local panel = CreateFrame("Frame", "EasyGatherMapFilter", WorldMapFrame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    panel:SetSize(24 + FILTER_COL_W * 3, 118 + FILTER_ROWS * FILTER_ROW_H)
+    panel:SetSize(24 + FILTER_COL_W * 3, 148 + FILTER_ROWS * FILTER_ROW_H)
     panel:SetPoint("BOTTOMLEFT", button, "TOPLEFT", 0, 4)
     panel:SetFrameStrata("FULLSCREEN_DIALOG")
     panel:SetFrameLevel(100)
@@ -737,14 +760,46 @@ local function MakeFilterPanel(button)
     end
 
     local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hint:SetPoint("BOTTOMLEFT", 14, 12)
+    hint:SetPoint("BOTTOMLEFT", 14, 40)
     hint:SetPoint("RIGHT", -14, 0)
+
+    -- Route buttons (turned off with "Route planning" in Settings)
+    local function RouteButton(label, w, tip, onClick)
+        local rb = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+        rb:SetSize(w, 24)
+        rb:SetText(label)
+        rb:SetScript("OnClick", function()
+            local mapID = WorldMapFrame:GetMapID()
+            panel:Hide()            -- out of the way of the route
+            onClick(mapID)
+        end)
+        rb:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(label, 1, 1, 1)
+            GameTooltip:AddLine(tip, 0.8, 0.8, 0.8, true)
+            GameTooltip:Show()
+        end)
+        rb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        return rb
+    end
+    panel.optimize = RouteButton("Optimized Route", 140,
+        "A general path through the best areas of this map (all saved nodes, ignoring the filter). Nodes not worth "
+        .. "a stop at your average gold/hr are greyed out and listed, so you know what to ride past.",
+        function(mapID) if ns.ShowOptimizedRoute then ns.ShowOptimizedRoute(mapID) end end)
+    panel.optimize:SetPoint("BOTTOMRIGHT", -14, 12)
+    panel.plan = RouteButton("Plan Route", 110,
+        "A loop through the nodes you've ticked above, on the map you're viewing.",
+        function(mapID) if ns.ShowPlannedRoute then ns.ShowPlannedRoute(mapID) end end)
+    panel.plan:SetPoint("RIGHT", panel.optimize, "LEFT", -6, 0)
     hint:SetJustifyH("LEFT")
     hint:SetText("Sorted by AH price, most profitable first. Dimmed = none saved on this map. Right-click the map button to hide or show all pins.")
 
     function panel:Refresh()
         self.showWorld:SetChecked(db.worldmap and true or false)
         self.showMini:SetChecked(db.minimap and true or false)
+        local planner = db.routePlanner ~= false
+        self.plan:SetShown(planner)
+        self.optimize:SetShown(planner)
         local counts = MapCounts()
         local prices = {}
         local function Sorted(list)
@@ -1080,6 +1135,7 @@ local function ArchiveSession()
     db.session = nil
     if not ses or NothingGathered(ses) then return end
     ses.ended = time()
+    if ns.FinishRoute then pcall(ns.FinishRoute, ses) end
     table.insert(db.history, 1, ses)
     while #db.history > 100 do table.remove(db.history) end
 end
@@ -1190,20 +1246,112 @@ end
 
 local ResetGPH -- forward
 local RefreshWindow -- forward (EasyGather window)
-local segMark = Segment(function(button) if button == "RightButton" then ResetGPH() end end, function(tt)
-    tt:AddLine(ACCENT .. "EasyGather" .. R .. " gold per hour")
-    tt:AddLine("A new session starts each time you log in; /reload keeps the current one. Finished sessions where you gathered something are saved to history (minimap button left-click).", 0.8, 0.8, 0.8, true)
-    tt:AddLine(GREY .. "Right-click: reset the session.  Minimap button right-click: hide this bar." .. R, nil, nil, nil, true)
+local OpenWindow    -- forward: OpenWindow(tab) shows the window on that tab
+-- Statistics shown when hovering the bar's sections.
+local rateText   -- gold/hr text, set once a minute by ComputeRate
+local function Total(ses) return (ses.gathered or 0) + (ses.junk or 0) + (ses.coin or 0) end
+
+local function PerHour(v, ses)
+    return (ses.secs or 0) >= 60 and Money(v * 3600 / ses.secs) or (GREY .. "-" .. R)
+end
+
+local function Share(v, ses)
+    local t = Total(ses)
+    return t > 0 and (" " .. GREY .. "(" .. math.floor(v * 100 / t + 0.5) .. "%)" .. R) or ""
+end
+
+-- Best and average gold/hr over the saved sessions (at least 10 minutes long).
+local function HistoryRates()
+    local best, bestAt, sum, secs = nil, nil, 0, 0
+    for _, h in ipairs(db.history) do
+        if (h.secs or 0) >= 600 then
+            local rate = Total(h) * 3600 / h.secs
+            if not best or rate > best then best, bestAt = rate, h.start end
+            sum, secs = sum + Total(h), secs + h.secs
+        end
+    end
+    return best, bestAt, secs > 0 and sum * 3600 / secs or nil
+end
+
+local function SessionItems(ses)
+    local list = {}
+    for id, c in pairs(ses.items or {}) do
+        local unit = AHPrice(id) or Num(select(11, ItemInfo(id))) or 0
+        list[#list + 1] = { id = id, n = c, value = unit * c }
+    end
+    table.sort(list, function(x, y)
+        if x.value ~= y.value then return x.value > y.value end
+        return x.n > y.n
+    end)
+    return list
+end
+
+local function Stat(tt, label, value)
+    tt:AddDoubleLine(label, value, 0.8, 0.8, 0.8, 1, 1, 1)
+end
+
+local function Hint(tt, text) tt:AddLine(GREY .. text .. R, nil, nil, nil, true) end
+
+local segMark = Segment(function(button)
+    if button == "RightButton" then ResetGPH() elseif OpenWindow then OpenWindow(1) end
+end, function(tt)
+    local ses = Session()
+    tt:AddLine(ACCENT .. "EasyGather" .. R .. " - this session", 1, 1, 1)
+    Stat(tt, "Started", date("%H:%M", ses.start) .. "  (" .. Duration(ses.secs or 0) .. " played)")
+    Stat(tt, "Earned", Money(Total(ses)))
+    Stat(tt, "Gold/hr", rateText or "-")
+    Stat(tt, "Nodes gathered", ses.gathers or 0)
+    local zone, best = nil, 0
+    for z, n in pairs(ses.zones or {}) do if n > best then zone, best = z, n end end
+    if zone then Stat(tt, "Top zone", ("%s (%d)"):format(zone, best)) end
+    local bestRate, bestAt, avg = HistoryRates()
+    tt:AddLine(" ")
+    tt:AddLine("History", 1, 0.82, 0)
+    Stat(tt, "Saved sessions", #db.history)
+    if avg then Stat(tt, "Average gold/hr", Money(avg)) end
+    if bestRate then Stat(tt, "Best gold/hr", Money(bestRate) .. GREY .. " (" .. date("%b %d", bestAt or 0) .. ")" .. R) end
+    tt:AddLine(" ")
+    Hint(tt, "Left-click: open session history.  Right-click: reset the session.")
 end)
 segMark.text:SetText(ACCENT .. "EG" .. R)
+
 local segRate = Segment(nil, function(tt)
+    local ses = Session()
     tt:AddLine("Gold per hour", 1, 1, 1)
-    tt:AddLine("Gathered + vendor loot + coin, divided by session time. Recalculated every 60 seconds.", 0.8, 0.8, 0.8, true)
+    Stat(tt, "This session", rateText or "-")
+    Stat(tt, "Gathered", PerHour(ses.gathered or 0, ses) .. "/hr")
+    Stat(tt, "Vendor loot", PerHour(ses.junk or 0, ses) .. "/hr")
+    Stat(tt, "Coin", PerHour(ses.coin or 0, ses) .. "/hr")
+    local bestRate, _, avg = HistoryRates()
+    if avg then Stat(tt, "Your average", Money(avg)) end
+    if bestRate then Stat(tt, "Your best", Money(bestRate)) end
+    tt:AddLine(" ")
+    Hint(tt, "Gathered + vendor loot + coin, divided by session time. Recalculated every 60 seconds.")
 end)
+
 local segGather = Segment(nil, function(tt)
+    local ses = Session()
     tt:AddLine("Gathered", 1, 1, 1)
-    tt:AddLine("Ore, herbs and other node loot at AH price (vendor price when there is no AH data).", 0.8, 0.8, 0.8, true)
+    Stat(tt, "Value", Money(ses.gathered or 0) .. Share(ses.gathered or 0, ses))
+    Stat(tt, "Per hour", PerHour(ses.gathered or 0, ses))
+    Stat(tt, "Nodes gathered", ses.gathers or 0)
+    if (ses.gathers or 0) > 0 then Stat(tt, "Average per node", Money((ses.gathered or 0) / ses.gathers)) end
+    local list = SessionItems(ses)
+    if #list > 0 then
+        tt:AddLine(" ")
+        tt:AddLine("Items this session", 1, 0.82, 0)
+        for i = 1, math.min(8, #list) do
+            local e = list[i]
+            local icon = ItemIcon and ItemIcon(e.id)
+            tt:AddDoubleLine((icon and ("|T" .. icon .. ":14:14|t ") or "") .. ItemName(e.id) .. GREY .. " x" .. e.n .. R,
+                e.value > 0 and Money(e.value) or (GREY .. "-" .. R), 1, 1, 1, 1, 1, 1)
+        end
+        if #list > 8 then Hint(tt, ("...and %d more (see the Gathered items tab)."):format(#list - 8)) end
+    end
+    tt:AddLine(" ")
+    Hint(tt, "Ore, herbs and other node loot at AH price (vendor price when there is no AH data).")
 end)
+
 local segScarce = Segment(nil, function(tt)
     tt:AddLine("Scarce drops (all nodes)", 1, 1, 1)
     local hits, gathers = 0, 0
@@ -1231,21 +1379,38 @@ local segScarce = Segment(nil, function(tt)
         if items then tt:AddLine("  " .. items, 0.7, 0.7, 0.7, true) end
     end
 end)
+
 local segJunk = Segment(nil, function(tt)
+    local ses = Session()
     tt:AddLine("Vendor loot", 1, 1, 1)
-    tt:AddLine("Grey and white items from mobs, at vendor sell price.", 0.8, 0.8, 0.8, true)
+    Stat(tt, "Value", Money(ses.junk or 0) .. Share(ses.junk or 0, ses))
+    Stat(tt, "Per hour", PerHour(ses.junk or 0, ses))
+    tt:AddLine(" ")
+    Hint(tt, "Grey and white items from mobs, at vendor sell price.")
 end)
+
 local segCoin = Segment(nil, function(tt)
+    local ses = Session()
     tt:AddLine("Coin", 1, 1, 1)
-    tt:AddLine("Money looted this session.", 0.8, 0.8, 0.8, true)
+    Stat(tt, "Looted", Money(ses.coin or 0) .. Share(ses.coin or 0, ses))
+    Stat(tt, "Per hour", PerHour(ses.coin or 0, ses))
+    tt:AddLine(" ")
+    Hint(tt, "Money looted this session.")
 end)
+
 local segTime = Segment(function(button) if button == "RightButton" then ResetGPH() end end, function(tt)
+    local ses = Session()
     tt:AddLine("Session time", 1, 1, 1)
-    tt:AddLine(GREY .. "Right-click: reset the session." .. R)
+    Stat(tt, "Started", date("%b %d  %H:%M", ses.start))
+    Stat(tt, "Time played", Duration(ses.secs or 0))
+    if (ses.secs or 0) >= 60 then
+        Stat(tt, "Nodes per hour", ("%.1f"):format((ses.gathers or 0) * 3600 / ses.secs))
+    end
+    tt:AddLine(" ")
+    Hint(tt, "Only counts time you're logged in. Right-click: reset the session.")
 end)
 
 -- Gold per hour is recalculated once a minute (TickGPH), not on every loot.
-local rateText
 local function ComputeRate()
     local ses = Session()
     local total = ses.gathered + ses.junk + ses.coin
@@ -1299,6 +1464,10 @@ function TickGPH(elapsed)
     local ses = Session()
     ses.secs = ses.secs + elapsed
     ses.seen = time()
+    if ns.TrackRoute and db.routeRecord ~= false then
+        local ok, err = pcall(ns.TrackRoute, elapsed)
+        if not ok then db.lastError = "route: " .. tostring(err) end
+    end
     anchorTick, rateTick = anchorTick + elapsed, rateTick + elapsed
     if anchorTick >= 1 then
         anchorTick = 0
@@ -1338,7 +1507,7 @@ local function CountLoot()
     local ses = Session()
     -- Loot that opens right after a gather belongs to that node.
     local node = lastGather.name and GetTime() - (lastGather.t or 0) < 5 and lastGather.name
-    local scarceHit = false
+    local scarceHit, mainQty = false, 0
     lastGather.name = nil
     for slot = 1, (GetNumLootItems and GetNumLootItems() or 0) do
         local link = GetLootSlotLink and Clear(GetLootSlotLink(slot))
@@ -1348,6 +1517,7 @@ local function CountLoot()
             qty, quality = Num(qty) or 1, Num(quality)
             if qty < 1 then qty = 1 end
             local kind = SourceKind(slot)
+            if node and kind ~= "Creature" and NODES[node] and itemID == NODES[node].item then mainQty = mainQty + qty end
             if node and kind ~= "Creature" and IsScarce(node, itemID) then
                 local r = db.scarce[node]
                 if not r then r = { n = 0, hits = 0, items = {} }; db.scarce[node] = r end
@@ -1370,6 +1540,7 @@ local function CountLoot()
         if not r then r = { n = 0, hits = 0, items = {} }; db.scarce[node] = r end
         r.n = r.n + 1
         if scarceHit then r.hits = r.hits + 1 end
+        if mainQty > 0 then r.q, r.qn = (r.q or 0) + mainQty, (r.qn or 0) + 1 end   -- main item per gather
         db.lastNode = node
         ses.gathers = ses.gathers + 1
         local zone = Clear(GetRealZoneText and GetRealZoneText()) or "?"
@@ -1394,7 +1565,7 @@ end
 -- EasyGather window: session history, gathered items, nodes & scarce, settings
 -------------------------------------------------------------------------------
 local win
-local TABS = { "Sessions", "Gathered items", "Nodes & scarce", "Settings" }
+local TABS = { "Sessions", "Gathered items", "Nodes & scarce", "Routes", "Settings" }
 local ROW_H, MAX_COLS, COL_GAP = 18, 8, 8
 local rows, mapNames = {}, {}
 
@@ -1488,6 +1659,8 @@ local function RenderTable(columns, data, emptyText)
                 GameTooltip:Show()
             end)
             r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+            r:SetScript("OnClick", function(self, button) if self.click then self.click(button) end end)
             rows[i] = r
         end
         x = 4
@@ -1505,7 +1678,7 @@ local function RenderTable(columns, data, emptyText)
                 fs:Hide()
             end
         end
-        r.tip = d.tip
+        r.tip, r.click = d.tip, d.click
         r:Show()
     end
     for i = #data + 1, #rows do rows[i]:Hide() end
@@ -1520,7 +1693,13 @@ local function ShowSessions()
         local rate = SessionRate(ses)
         local char = ses.char and ses.char:match("^[^-]+") or "-"
         data[#data + 1] = { label, char, Duration(ses.secs or 0), rate and Money(rate) or (GREY .. "-" .. R),
-            Money(ses.gathered), Money(ses.junk), Money(ses.coin), TopZone(ses), tip = SessionTip(ses, label) }
+            Money(ses.gathered), Money(ses.junk), Money(ses.coin), TopZone(ses),
+            click = function() if ns.ShowSessionRoute then ns.ShowSessionRoute(ses, label) end end,
+            tip = function(tt)
+                SessionTip(ses, label)(tt)
+                tt:AddLine(" ")
+                tt:AddLine(GREY .. "Click: show this session's route on the map." .. R)
+            end }
     end
     add(cur, ACCENT .. "Now" .. R .. " (since " .. date("%H:%M", cur.start) .. ")")
     local best, bestWhen, earned = nil, nil, 0
@@ -1531,7 +1710,7 @@ local function ShowSessions()
         if rate and (not best or rate > best) then best, bestWhen = rate, date("%b %d", ses.start or 0) end
     end
     win.summary:SetText(("Saved sessions: %d.  Earned across them: %s.  Best gold/hr: %s.\n"
-        .. GREY .. "A new session starts each time you log in; /reload keeps the current one. Hover a row for its items." .. R)
+        .. GREY .. "A new session starts each time you log in; /reload keeps the current one. Hover a row for its items, click it for its route." .. R)
         :format(#db.history, Money(earned), best and (Money(best) .. " (" .. bestWhen .. ")") or "-"))
     RenderTable({ { "When", 120 }, { "Character", 90 }, { "Time", 60, "RIGHT" }, { "Gold/hr", 84, "RIGHT" },
         { "Gathered", 78, "RIGHT" }, { "Vendor", 70, "RIGHT" }, { "Coin", 70, "RIGHT" }, { "Top zone", 110 } }, data)
@@ -1635,11 +1814,11 @@ local function Confirm(text, fn) StaticPopup_Show("EASYGATHER_CONFIRM", text, ni
 
 local function BuildSettings(panel)
     local checks = {}
-    local function Check(label, y, tip, get, set)
+    local function Check(label, y, tip, get, set, x)
         local ok, cb = pcall(CreateFrame, "CheckButton", nil, panel, "UICheckButtonTemplate")
         if not ok or not cb then return end
         cb:SetSize(26, 26)
-        cb:SetPoint("TOPLEFT", 0, y)
+        cb:SetPoint("TOPLEFT", x or 0, y)
         local text = cb.text or cb.Text
         if not text then
             text = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
@@ -1670,6 +1849,15 @@ local function BuildSettings(panel)
     Check("Minimap button", -98, "If you hide it, open this window again with /eg window.",
         function() return not db.hideButton end,
         function(v) db.hideButton = not v; if EasyGatherMinimapButton then EasyGatherMinimapButton:SetShown(v) end end)
+
+    local headR = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    headR:SetPoint("TOPLEFT", 364, 0)
+    headR:SetText("Routes")
+    Check("Record session routes", -20, "Saves the path you ride and where you gathered, so you can click a session to see its route. "
+        .. "Routes you already recorded stay viewable.",
+        function() return db.routeRecord ~= false end, function(v) db.routeRecord = v end, 360)
+    Check("Route planning", -46, "The Plan Route and Optimized Route buttons on the world map filter, and the Routes tab.",
+        function() return db.routePlanner ~= false end, function(v) db.routePlanner = v end, 360)
 
     local head2 = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     head2:SetPoint("TOPLEFT", 4, -138)
@@ -1773,15 +1961,7 @@ local function MakeWindow()
         end
         t:SetText("EasyGather")
     end
-    local portraitIcon = "Interface\\Icons\\Trade_Mining"
-    if win.SetPortraitToAsset then
-        pcall(win.SetPortraitToAsset, win, portraitIcon)
-    else
-        local p = win.portrait or win.Portrait or (win.PortraitContainer and win.PortraitContainer.portrait)
-        if p then
-            if SetPortraitToTexture then pcall(SetPortraitToTexture, p, portraitIcon) else p:SetTexture(portraitIcon) end
-        end
-    end
+    SetLogoPortrait(win)
 
     -- inset: the darker panel that holds the tables
     local inset = win.Inset
@@ -1906,7 +2086,7 @@ RefreshWindow = function()
     elseif PanelTemplates_SetTab then
         pcall(PanelTemplates_SetTab, win, tab)
     end
-    local table_view = tab ~= 4
+    local table_view = tab ~= 5
     win.headFrame:SetShown(table_view)
     win.scroll:SetShown(table_view)
     win.empty:SetShown(table_view)
@@ -1914,6 +2094,13 @@ RefreshWindow = function()
     if tab == 1 then ShowSessions()
     elseif tab == 2 then ShowItems()
     elseif tab == 3 then ShowNodes()
+    elseif tab == 4 then
+        if db.routePlanner == false then
+            win.summary:SetText("Route planning is turned off.\n" .. GREY .. "Turn it back on in the Settings tab." .. R)
+            RenderTable({ { "Zone", 170 } }, {}, "Route planning is turned off in Settings.")
+        elseif ns.ShowRoutesTab then
+            ns.ShowRoutesTab(win, RenderTable)
+        end
     else
         win.summary:SetText("Display options, maintenance and info.\n"
             .. GREY .. "Changes apply right away and are saved for all your characters." .. R)
@@ -1926,15 +2113,21 @@ local function ToggleWindow()
     win:SetShown(not win:IsShown())
 end
 
+OpenWindow = function(tab)
+    if not win then MakeWindow() end
+    db.windowTab = tab or db.windowTab
+    if win:IsShown() then RefreshWindow() else win:Show() end
+end
+
 -------------------------------------------------------------------------------
 -- What's new: shown once per feature release to players updating from an older version
 -------------------------------------------------------------------------------
-local NEWS_VERSION = "1.2"
+local NEWS_VERSION = "1.3"
 local NEWS = {
-    "|cffffd100Node filter on the world map|r - click the new EasyGather button in the bottom-left corner of the map and tick the herbs and ores you want to see. Types saved on the map you're viewing are listed first.",
-    "|cffffd100Same filter on the minimap|r - hidden node types disappear from the minimap dots too.",
-    "|cffffd100Out of the way|r - the map button replaces the \"My gathered nodes\" checkbox, which other addons could cover. Right-click the button to hide or show all your pins.",
-    "|cffffd100Also new since 1.1|r - the EasyGather window (left-click the minimap button or /eg window) with session history, gathered items, nodes and settings.",
+    "|cffffd100Session routes|r - EasyGather now records the path you ride while gathering. Click a session on the Sessions tab to see its route on the world map, from the first gather (green) to the last (red).",
+    "|cffffd100Routes tab|r - pick a zone and EasyGather plans a loop through your saved nodes there (using your map filter), numbered from the node closest to you. Right-click a zone for your best recorded route there.",
+    "|cffffd100Gold bar statistics|r - hover any section of the bar for details; left-click EG to open your session history.",
+    "|cffffd100New look|r - the EasyGather logo on the map button, the minimap button and the window.",
 }
 local news
 
@@ -1977,15 +2170,7 @@ local function ShowNews()
             end
             t:SetText(title)
         end
-        local icon = "Interface\\Icons\\Trade_Mining"
-        if news.SetPortraitToAsset then
-            pcall(news.SetPortraitToAsset, news, icon)
-        else
-            local pt = news.portrait or news.Portrait or (news.PortraitContainer and news.PortraitContainer.portrait)
-            if pt then
-                if SetPortraitToTexture then pcall(SetPortraitToTexture, pt, icon) else pt:SetTexture(icon) end
-            end
-        end
+        SetLogoPortrait(news)
 
         local head = news:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
         head:SetPoint("TOPLEFT", 70, -32)
@@ -2157,6 +2342,10 @@ f:SetScript("OnEvent", function(_, event, ...)
         db.items = db.items or {}
         db.daily = db.daily or {}
         db.hiddenItems = db.hiddenItems or {}
+        if not db.routesTab then   -- 1.3 added the Routes tab before Settings
+            if db.windowTab == 4 then db.windowTab = 5 end
+            db.routesTab = true
+        end
         for i = #db.history, 1, -1 do   -- drop saved sessions where nothing was gathered
             local h = db.history[i]
             if (h.gathered or 0) <= 0 and (h.gathers or 0) == 0 and next(h.items or {}) == nil then
@@ -2401,3 +2590,28 @@ SlashCmdList.EASYGATHER = function(msg)
         print("  Minimap button: left-click window, right-click gold bar, shift-right-click zone list")
     end
 end
+
+-------------------------------------------------------------------------------
+-- Helpers shared with Routes.lua
+-------------------------------------------------------------------------------
+ns.API = {
+    DB = function() return db end,
+    NODES = NODES,
+    PlayerPos = PlayerPos,
+    Session = Session,
+    SessionRate = SessionRate,
+    NodeShown = NodeShown,
+    CanGather = CanGather,
+    PriceText = PriceText,
+    PriceValue = PriceValue,
+    AverageRate = function() local _, _, avg = HistoryRates(); return avg end,
+    CurrentRate = function() return (SessionRate(Session())) end,
+    UpdateWorldMap = function() UpdateWorldMap() end,
+    Money = Money,
+    Duration = Duration,
+    MapName = MapName,
+    MapCanvas = MapCanvas,
+    Print = Print,
+    OpenWindow = function(tab) OpenWindow(tab) end,
+    HideWindow = function() if EasyGatherWindow then EasyGatherWindow:Hide() end end,
+}
