@@ -11,7 +11,7 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 **Saved nodes on your maps**
 - Every node you gather is saved: where it was, how many times you've gathered it, and when.
 - **Minimap:** a tiny red dot marks each saved node. It's small enough to sit inside the game's own node icon, so you can still see whether the node is up. Hover the dot for skill, price and history.
-- **World map:** item icons mark your saved nodes. Use the **My gathered nodes** checkbox on the map to show or hide them.
+- **World map:** item icons mark your saved nodes. Click the EasyGather button in the map's bottom-left corner to filter which herbs and ores are shown, sorted by AH price so the most profitable are on top. The filter applies to the minimap dots too. Right-click the button to hide or show all pins.
 - Nodes you tried to gather without enough skill are saved too and marked with a red X on the world map.
 
 **Scarce drops**
@@ -34,7 +34,7 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 
 **AH prices**
 - Uses **Auctionator** prices when Auctionator is installed.
-- Otherwise click **Scan Ore/Herbs** at the top of the Auction House (or type `/eg scan`) to scan prices for every ore and herb.
+- Otherwise click **Scan Ore/Herbs** at the top of the Auction House (or type `/eg scan`) to scan prices for every ore and herb. The button shows the scan's progress (click again to cancel), and a fresh scan is used over older Auctionator prices.
 
 ## Commands
 
@@ -50,6 +50,7 @@ A small, lightweight Mining and Herbalism helper. It shows you what a node needs
 | `/eg reset` | Start a new gold per hour session |
 | `/eg button` | Show or hide the minimap button |
 | `/eg news` | Show what's new in this version |
+| `/eg status` | Details to include when reporting a problem |
 | `/eg clear` / `/eg clear all` | Delete saved nodes for this zone / everywhere |
 
 **Minimap button:** left-click opens the EasyGather window, right-click shows or hides the gold per hour bar, shift-right-click lists this zone's nodes. Drag it to move it.

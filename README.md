@@ -20,7 +20,9 @@ and tracks what your gathering earns. Everything is information; it never gather
 - Every node you gather is saved with its position, how many times you've gathered it and when.
 - **Minimap:** a tiny red dot per saved node, small enough to sit inside the game's own node icon so you can still
   see whether the node is up. Hover it for skill, price and history.
-- **World map:** item icons mark your saved nodes; the **My gathered nodes** checkbox on the map shows or hides them.
+- **World map:** item icons mark your saved nodes. The EasyGather button in the map's bottom-left corner opens a
+  filter: tick the herbs and ores you want to see (sorted by AH price, most profitable first). The filter applies to
+  the minimap dots too. Right-click the button to hide or show all pins.
 - Nodes you tried without enough skill are saved too and marked with a red X on the world map.
 
 ### Scarce drops
@@ -46,7 +48,8 @@ and tracks what your gathering earns. Everything is information; it never gather
 
 ### AH prices
 - Uses **Auctionator** prices when Auctionator is installed.
-- Otherwise click **Scan Ore/Herbs** at the top of the Auction House (or `/eg scan`).
+- Otherwise click **Scan Ore/Herbs** at the top of the Auction House (or `/eg scan`). The button shows progress;
+  click it again to cancel. A fresh EasyGather scan is used over older Auctionator prices.
 
 ## Commands
 
@@ -61,6 +64,7 @@ and tracks what your gathering earns. Everything is information; it never gather
 | `/eg reset` | Start a new gold per hour session |
 | `/eg button` | Show or hide the minimap button |
 | `/eg news` | Show what's new in this version |
+| `/eg status` | Details to include when reporting a problem |
 | `/eg clear` / `/eg clear all` | Delete saved nodes for this zone / everywhere |
 
 **Minimap button:** left-click opens the EasyGather window, right-click shows or hides the gold per hour bar, shift-right-click
@@ -75,8 +79,8 @@ lists this zone's nodes. Drag to move.
 Push a version tag and GitHub Actions packages the addon (see `.pkgmeta`) and publishes it:
 
 ```
-git tag -a v1.1.0 -m "EasyGather 1.1.0"
-git push origin v1.1.0
+git tag -a v1.2.0 -m "EasyGather 1.2.0"
+git push origin v1.2.0
 ```
 
 The CurseForge upload needs the `CF_API_KEY` repository secret and `## X-Curse-Project-ID` in `EasyGather/EasyGather.toc`.

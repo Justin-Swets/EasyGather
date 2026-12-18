@@ -87,13 +87,23 @@ end
 
 -- Copper price for one item (and when we saw it), or nil.
 local function PriceValue(info)
-    -- Prefer Auctionator's database when it's installed.
+    local rec = db and db.prices[info.item]
+    -- Auctionator's price, unless our own scan is newer: otherwise an EasyGather
+    -- scan would change nothing for anyone who also has Auctionator.
     local api = Auctionator and Auctionator.API and Auctionator.API.v1
     if api and api.GetAuctionPriceByItemID then
         local ok, p = pcall(api.GetAuctionPriceByItemID, ADDON, info.item)
-        if ok and p and p > 0 then return p end
+        if ok and type(p) == "number" and not Secret(p) and p > 0 then
+            local ourAge = rec and rec.t and (time() - rec.t) / 86400   -- days
+            local theirAge
+            if api.GetAuctionAgeByItemID then
+                local ok2, a = pcall(api.GetAuctionAgeByItemID, ADDON, info.item)
+                if ok2 and type(a) == "number" and not Secret(a) then theirAge = a end
+            end
+            -- Auctionator ages are whole days (0 = today); ours wins if from the same day or newer
+            if not ourAge or ourAge >= (theirAge or 0) + 1 then return p end
+        end
     end
-    local rec = db and db.prices[info.item]
     if rec then return rec.p, rec.t end
 end
 
@@ -269,6 +279,7 @@ local function SafeAugment(tt, data, source)
     local ok, err = pcall(Augment, tt, data, source)
     if not ok then
         errorCount = errorCount + 1
+        if db then db.lastError = "tooltip: " .. tostring(err) end
         if debugMode or errorCount <= 5 then Log("tooltip error (" .. tostring(source) .. "): " .. tostring(err)) end
     end
 end
@@ -290,6 +301,7 @@ if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and
 end
 
 ns.SetDebug = function(on) debugMode = on end
+ns.TooltipErrors = function() return errorCount end
 
 local function PinEnter(self)
     local n, info = self.node, NODES[self.node.name]
@@ -393,6 +405,13 @@ local MM_SIZE = {
 local mmPins = {}
 local last = {}
 
+-- Node filter from the world map button: db.hiddenItems[itemID] = true hides
+-- every node type whose main drop is that item, on both maps.
+local function NodeShown(name)
+    local info = NODES[name]
+    return not (info and db.hiddenItems and db.hiddenItems[info.item])
+end
+
 local MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
 local function RoundTex(tex, parent, size)
     tex:SetSize(size, size)
@@ -455,7 +474,7 @@ local function UpdateMinimap()
 
         for _, list in pairs(db.nodes) do
             for _, n in ipairs(list) do
-                if n.inst == inst and n.wn then
+                if n.inst == inst and n.wn and NodeShown(n.name) then
                     local dy = n.wn - pn          -- north = up
                     local dx = pw - n.ww          -- east = right
                     if math.abs(dx) < radius and math.abs(dy) < radius then
@@ -493,7 +512,7 @@ local function MapCanvas()
 end
 
 local function DrawWorldMap()
-    if mapToggle and db then mapToggle:SetChecked(db.worldmap and true or false) end
+    if mapToggle and db then mapToggle:Sync() end
     for _, p in ipairs(wmPins) do p:Hide() end
     if not (db and db.worldmap and WorldMapFrame and WorldMapFrame:IsShown()) then return end
 
@@ -506,7 +525,10 @@ local function DrawWorldMap()
 
     local w, h = canvas:GetSize()
     local size = 14 / (wmScale > 0 and wmScale or 1)
-    for i, n in ipairs(list) do
+    local i = 0
+    for _, n in ipairs(list) do
+      if NodeShown(n.name) then
+        i = i + 1
         local p = wmPins[i]
         if not p then
             p = CreateFrame("Frame", nil, canvas)
@@ -534,6 +556,7 @@ local function DrawWorldMap()
         p:ClearAllPoints()
         p:SetPoint("CENTER", canvas, "TOPLEFT", n.x * w, -n.y * h)
         p:Show()
+      end
     end
 end
 
@@ -542,38 +565,289 @@ UpdateWorldMap = function()
     if not ok then Log("worldmap error: " .. tostring(err)) end
 end
 
--- Checkbox on the big map: show or hide the nodes you've gathered from.
-function MakeMapToggle()
-    if mapToggle or not WorldMapFrame then return end
-    local area = WorldMapFrame.ScrollContainer or WorldMapFrame
-    local cb = CreateFrame("CheckButton", "EasyGatherMapToggle", WorldMapFrame, "UICheckButtonTemplate")
-    cb:SetSize(24, 24)
-    cb:SetPoint("TOPRIGHT", area, "TOPRIGHT", -96, -6)
-    cb:SetFrameLevel(area:GetFrameLevel() + 2500)
-    local bg = cb:CreateTexture(nil, "BACKGROUND")
-    bg:SetColorTexture(0, 0, 0, 0.6)
-    bg:SetPoint("TOPLEFT", -2, 1)
-    bg:SetPoint("BOTTOMRIGHT", 88, -1)
-    local label = cb.text or cb.Text or _G["EasyGatherMapToggleText"]
+-- World map button (bottom-left corner) and its node filter panel.
+-- Left-click opens the filter, right-click shows or hides all your pins.
+local FILTER_ROWS, FILTER_COL_W, FILTER_ROW_H = 15, 206, 16
+
+-- "1g 05s", "39s", "8c": short enough for a filter row.
+local function ShortPrice(c)
+    c = math.floor(c + 0.5)
+    local g, sv = math.floor(c / 10000), math.floor(c / 100) % 100
+    if g > 0 then return ("|cffffd100%dg|r |cffc7c7cf%02ds|r"):format(g, sv) end
+    if sv > 0 then return ("|cffc7c7cf%ds|r"):format(sv) end
+    return ("|cffeda55f%dc|r"):format(c)
+end
+local filterGroups   -- { Herbalism = { {item, name, skill, prof, node}, ... }, Mining = {...} }
+
+local function BuildFilterGroups()
+    filterGroups = { Herbalism = {}, Mining = {} }
+    local byItem = {}
+    for name, info in pairs(NODES) do
+        local e = byItem[info.item]
+        if not e then
+            e = { item = info.item, name = info.prof == "Herbalism" and name or info.itemName,
+                skill = info.skill, prof = info.prof, node = name }
+            byItem[info.item] = e
+            table.insert(filterGroups[info.prof], e)
+        elseif info.skill < e.skill then
+            e.skill, e.node = info.skill, name
+        end
+    end
+end
+
+local function MapCounts()
+    local counts = {}
+    local mapID = WorldMapFrame and WorldMapFrame:GetMapID()
+    for _, n in ipairs(mapID and db.nodes[mapID] or {}) do
+        local info = NODES[n.name]
+        if info then counts[info.item] = (counts[info.item] or 0) + 1 end
+    end
+    return counts
+end
+
+local function SmallButton(parent, text, onClick)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetSize(10, 16)
+    b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    b.text:SetPoint("CENTER")
+    b.text:SetText(text)
+    b:SetWidth(b.text:GetStringWidth() + 10)
+    b:SetHighlightTexture("Interface/QuestFrame/UI-QuestTitleHighlight", "ADD")
+    b:SetScript("OnClick", onClick)
+    return b
+end
+
+local function FilterCheck(parent, size)
+    local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    cb:SetSize(size, size)
+    local label = cb.text or cb.Text
     if not label then
         label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        label:SetPoint("LEFT", cb, "RIGHT", 0, 0)
+        label:SetPoint("LEFT", cb, "RIGHT", 2, 0)
     end
     label:SetFontObject("GameFontHighlightSmall")
-    label:SetText("My gathered nodes")
-    cb:SetChecked(db.worldmap and true or false)
-    cb:SetScript("OnClick", function(self)
+    cb.label = label
+    return cb
+end
+
+local function SetGroup(prof, shown)
+    for _, e in ipairs(filterGroups[prof]) do db.hiddenItems[e.item] = (not shown) or nil end
+    dirty = true
+    UpdateWorldMap()
+end
+
+local function MakeFilterPanel(button)
+    BuildFilterGroups()
+    local panel = CreateFrame("Frame", "EasyGatherMapFilter", WorldMapFrame, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    panel:SetSize(24 + FILTER_COL_W * 3, 118 + FILTER_ROWS * FILTER_ROW_H)
+    panel:SetPoint("BOTTOMLEFT", button, "TOPLEFT", 0, 4)
+    panel:SetFrameStrata("FULLSCREEN_DIALOG")
+    panel:SetFrameLevel(100)
+    panel:EnableMouse(true)   -- clicks on the panel don't go through to the map
+    if panel.SetBackdrop then
+        -- solid dark background (the dialog texture let the map show through)
+        panel:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface/DialogFrame/UI-DialogBox-Border",
+            edgeSize = 20,
+            insets = { left = 5, right = 5, top = 5, bottom = 5 },
+        })
+        panel:SetBackdropColor(0.04, 0.04, 0.05, 0.96)
+    end
+    panel:Hide()
+
+    local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOPLEFT", 14, -12)
+    title:SetText("EasyGather - my gathered nodes")
+    local close = CreateFrame("Button", nil, panel, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", 0, 0)
+    close:SetScript("OnClick", function() panel:Hide() end)
+
+    panel.showWorld = FilterCheck(panel, 22)
+    panel.showWorld:SetPoint("TOPLEFT", 10, -30)
+    panel.showWorld.label:SetText("Show pins on the world map")
+    panel.showWorld:SetScript("OnClick", function(self)
         db.worldmap = self:GetChecked() and true or false
         UpdateWorldMap()
     end)
-    cb:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    panel.showMini = FilterCheck(panel, 22)
+    panel.showMini:SetPoint("TOPLEFT", 12 + FILTER_COL_W * 1.3, -30)
+    panel.showMini.label:SetText("Show dots on the minimap")
+    panel.showMini:SetScript("OnClick", function(self)
+        db.minimap = self:GetChecked() and true or false
+        dirty = true
+        UpdateWorldMap()
+    end)
+
+    -- column headers: Herbalism spans two columns, Mining one
+    local function Header(text, x, prof)
+        local h = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        h:SetPoint("TOPLEFT", x, -62)
+        h:SetText(text)
+        local all = SmallButton(panel, "All", function() SetGroup(prof, true) end)
+        all:SetPoint("LEFT", h, "RIGHT", 8, 0)
+        local none = SmallButton(panel, "None", function() SetGroup(prof, false) end)
+        none:SetPoint("LEFT", all, "RIGHT", 2, 0)
+    end
+    Header("Herbalism", 16, "Herbalism")
+    Header("Mining", 16 + FILTER_COL_W * 2, "Mining")
+    local line = panel:CreateTexture(nil, "ARTWORK")
+    line:SetPoint("TOPLEFT", 12, -80)
+    line:SetPoint("TOPRIGHT", -12, -80)
+    line:SetHeight(1)
+    line:SetColorTexture(1, 0.82, 0, 0.35)
+
+    panel.rows = {}
+    local function Row(i)
+        local r = panel.rows[i]
+        if r then return r end
+        r = FilterCheck(panel, 18)
+        local col, row = math.floor((i - 1) / FILTER_ROWS), (i - 1) % FILTER_ROWS
+        r:SetPoint("TOPLEFT", 10 + col * FILTER_COL_W, -84 - row * FILTER_ROW_H)
+        r:SetHitRectInsets(0, -(FILTER_COL_W - 24), 0, 0)   -- the name is clickable too
+        r.icon = r:CreateTexture(nil, "ARTWORK")
+        r.icon:SetSize(14, 14)
+        r.icon:SetPoint("LEFT", r, "RIGHT", 1, 0)
+        r.label:ClearAllPoints()
+        r.label:SetPoint("LEFT", r.icon, "RIGHT", 4, 0)
+        r.label:SetWidth(FILTER_COL_W - 100)
+        r.price = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        r.price:SetPoint("LEFT", r, "LEFT", FILTER_COL_W - 64, 0)
+        r.price:SetWidth(54)
+        r.price:SetJustifyH("RIGHT")
+        r.label:SetJustifyH("LEFT")
+        r.label:SetWordWrap(false)
+        r:SetScript("OnClick", function(self)
+            db.hiddenItems[self.entry.item] = (not self:GetChecked()) or nil
+            dirty = true
+            UpdateWorldMap()
+        end)
+        r:SetScript("OnEnter", function(self)
+            local e = self.entry
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(e.name, 1, 1, 1)
+            GameTooltip:AddLine(e.prof .. " " .. e.skill, 0.8, 0.8, 0.8)
+            GameTooltip:AddDoubleLine("AH price", PriceText({ item = e.item }), 0.8, 0.8, 0.8)
+            GameTooltip:AddLine(("Saved on this map: %d"):format(self.count or 0), 0.8, 0.8, 0.8)
+            GameTooltip:Show()
+        end)
+        r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        panel.rows[i] = r
+        return r
+    end
+
+    local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hint:SetPoint("BOTTOMLEFT", 14, 12)
+    hint:SetPoint("RIGHT", -14, 0)
+    hint:SetJustifyH("LEFT")
+    hint:SetText("Sorted by AH price, most profitable first. Dimmed = none saved on this map. Right-click the map button to hide or show all pins.")
+
+    function panel:Refresh()
+        self.showWorld:SetChecked(db.worldmap and true or false)
+        self.showMini:SetChecked(db.minimap and true or false)
+        local counts = MapCounts()
+        local prices = {}
+        local function Sorted(list)
+            for _, e in ipairs(list) do prices[e.item] = PriceValue({ item = e.item }) or 0 end
+            table.sort(list, function(x, y)
+                local px, py = prices[x.item], prices[y.item]
+                if px ~= py then return px > py end          -- most valuable first; no price last
+                if x.skill ~= y.skill then return x.skill < y.skill end
+                return x.name < y.name
+            end)
+            return list
+        end
+        local slot = 0
+        local function Fill(list, firstSlot)
+            slot = firstSlot
+            for _, e in ipairs(Sorted(list)) do
+                slot = slot + 1
+                local r = Row(slot)
+                local c = counts[e.item] or 0
+                r.entry, r.count = e, c
+                r:SetChecked(not db.hiddenItems[e.item])
+                r.icon:SetTexture(ItemIcon and ItemIcon(e.item) or Icon(e.node))
+                r.icon:SetDesaturated(c == 0)
+                r.label:SetText(SkillColor(e.prof, e.skill) .. e.name .. "|r" .. (c > 0 and ("|cff9d9d9d (" .. c .. ")|r") or ""))
+                r.label:SetAlpha(c > 0 and 1 or 0.6)
+                r.price:SetText(prices[e.item] > 0 and ShortPrice(prices[e.item]) or "|cff9d9d9d-|r")
+                r.price:SetAlpha(c > 0 and 1 or 0.6)
+                r:Show()
+            end
+        end
+        Fill(filterGroups.Herbalism, 0)                  -- columns 1 and 2
+        local herbEnd = slot
+        Fill(filterGroups.Mining, FILTER_ROWS * 2)       -- column 3
+        for i = herbEnd + 1, FILTER_ROWS * 2 do if self.rows[i] then self.rows[i]:Hide() end end
+        for i = slot + 1, #self.rows do if self.rows[i] then self.rows[i]:Hide() end end
+    end
+    panel:SetScript("OnShow", panel.Refresh)
+    return panel
+end
+
+function MakeMapToggle()
+    if mapToggle or not WorldMapFrame then return end
+    local area = WorldMapFrame.ScrollContainer or WorldMapFrame
+    -- The EasyGather logo (it has its own gold frame, like the other square
+    -- buttons on the Forever world map). The art nudges down while pressed.
+    local b = CreateFrame("Button", "EasyGatherMapButton", WorldMapFrame)
+    b:SetSize(40, 40)
+    b:SetPoint("BOTTOMLEFT", area, "BOTTOMLEFT", 8, 8)
+    b:SetFrameStrata("DIALOG")   -- above our own pins
+    b:SetFrameLevel(50)
+    b.icon = b:CreateTexture(nil, "ARTWORK")
+    b.icon:SetAllPoints()
+    b.icon:SetTexture("Interface\\AddOns\\EasyGather\\Media\\EasyGatherIcon")
+    b.off = b:CreateTexture(nil, "OVERLAY")
+    b.off:SetSize(14, 14)
+    b.off:SetPoint("BOTTOMRIGHT", -3, 3)
+    b.off:SetTexture("Interface\\RaidFrame\\ReadyCheck-NotReady")
+    b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+    local hl = b:GetHighlightTexture()
+    if hl then hl:ClearAllPoints(); hl:SetPoint("TOPLEFT", 3, -3); hl:SetPoint("BOTTOMRIGHT", -3, 3) end
+    b:SetScript("OnMouseDown", function(self)
+        self.icon:ClearAllPoints()
+        self.icon:SetPoint("TOPLEFT", 1, -1)
+        self.icon:SetPoint("BOTTOMRIGHT", 1, -1)
+    end)
+    b:SetScript("OnMouseUp", function(self)
+        self.icon:ClearAllPoints()
+        self.icon:SetAllPoints()
+    end)
+    b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    b.panel = MakeFilterPanel(b)
+
+    function b:Sync()
+        local hidden = 0
+        for _ in pairs(db.hiddenItems) do hidden = hidden + 1 end
+        self.icon:SetDesaturated(not db.worldmap)
+        self.off:SetShown(not db.worldmap)
+        self.hidden = hidden
+        if self.panel:IsShown() then self.panel:Refresh() end
+    end
+    b:SetScript("OnClick", function(self, button)
+        if button == "RightButton" then
+            db.worldmap = not db.worldmap
+            UpdateWorldMap()
+        else
+            self.panel:SetShown(not self.panel:IsShown())
+        end
+    end)
+    b:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText("EasyGather")
-        GameTooltip:AddLine("Show the nodes you have gathered from on this map.", 1, 1, 1, true)
+        GameTooltip:AddLine("Pins: " .. (db.worldmap and "|cff40ff40shown|r" or "|cffff4040hidden|r"), 1, 1, 1)
+        if (self.hidden or 0) > 0 then
+            GameTooltip:AddLine(("Filter: %d node type%s hidden"):format(self.hidden, self.hidden == 1 and "" or "s"), 1, 1, 1)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Left-click: filter which nodes are shown", 0.8, 0.8, 0.8)
+        GameTooltip:AddLine("Right-click: hide or show all your pins", 0.8, 0.8, 0.8)
         GameTooltip:Show()
     end)
-    cb:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    mapToggle = cb
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    mapToggle = b
+    b:Sync()
 end
 
 -------------------------------------------------------------------------------
@@ -598,16 +872,36 @@ local function StorePrice(itemID, unit, force)
 end
 
 local function Answered(itemID)
-    if scan:IsShown() and scan.current == itemID then scan.waiting = false end
+    if scan:IsShown() and scan.current == itemID and scan.waiting then
+        scan.waiting = false
+        scan.answered = scan.answered + 1
+    end
+end
+
+local function ScanLabel()
+    if not scan.button then return end
+    if scan:IsShown() and scan.queue then
+        scan.button:SetText(("Scanning %d/%d"):format(math.max(scan.i, 1), #scan.queue))
+    else
+        scan.button:SetText("Scan Ore/Herbs")
+    end
+end
+
+local function StopScan(msg)
+    scan:Hide()
+    ScanLabel()
+    if msg then Print(msg) end
 end
 
 local function ReadCommodityResults(itemID)
-    if not itemID or Secret(itemID) or not ITEMS[itemID] then return end
+    if not itemID or Secret(itemID) then Answered(scan.current); return end
+    if not ITEMS[itemID] then return end
     local best
     local ok, n = pcall(C_AuctionHouse.GetNumCommoditySearchResults, itemID)
     for i = 1, (ok and n or 0) do
         local ok2, r = pcall(C_AuctionHouse.GetCommoditySearchResultInfo, itemID, i)
-        if ok2 and r and r.unitPrice and (not best or r.unitPrice < best) then best = r.unitPrice end
+        local up = ok2 and r and r.unitPrice
+        if type(up) == "number" and not Secret(up) and up > 0 and (not best or up < best) then best = up end
     end
     StorePrice(itemID, best, scan:IsShown())
     Answered(itemID)
@@ -615,13 +909,14 @@ end
 
 local function ReadItemResults(itemKey)
     local itemID = type(itemKey) == "table" and itemKey.itemID
-    if not itemID or Secret(itemID) or not ITEMS[itemID] then return end
+    if not itemID or Secret(itemID) then Answered(scan.current); return end
+    if not ITEMS[itemID] then return end
     local best
     local ok, n = pcall(C_AuctionHouse.GetNumItemSearchResults, itemKey)
     for i = 1, (ok and n or 0) do
         local ok2, r = pcall(C_AuctionHouse.GetItemSearchResultInfo, itemKey, i)
         local price = ok2 and r and r.buyoutAmount
-        if price and price > 0 and (not best or price < best) then best = price end
+        if type(price) == "number" and not Secret(price) and price > 0 and (not best or price < best) then best = price end
     end
     StorePrice(itemID, best, scan:IsShown())
     Answered(itemID)
@@ -632,7 +927,8 @@ local function ReadLegacyResults(force)
     local best = {}
     for i = 1, GetNumAuctionItems("list") do
         local _, _, count, _, _, _, _, _, _, buyout, _, _, _, _, _, _, itemID = GetAuctionItemInfo("list", i)
-        if itemID and ITEMS[itemID] and buyout and buyout > 0 and count and count > 0 then
+        if itemID and not Secret(itemID) and ITEMS[itemID] and type(buyout) == "number" and not Secret(buyout)
+            and buyout > 0 and type(count) == "number" and not Secret(count) and count > 0 then
             local unit = buyout / count
             if not best[itemID] or unit < best[itemID] then best[itemID] = unit end
         end
@@ -641,6 +937,10 @@ local function ReadLegacyResults(force)
 end
 
 local function StartScan()
+    if scan:IsShown() then
+        StopScan(("Scan cancelled after %d of %d items."):format(scan.i, #scan.queue))
+        return
+    end
     if not AHOpen() then
         Print("Open the Auction House first.")
         return
@@ -651,8 +951,10 @@ local function StartScan()
     end
     table.sort(q)
     scan.queue, scan.i, scan.waiting, scan.current = q, 0, false, nil
+    scan.answered, scan.blocked, scan.started = 0, 0, GetTime()
     scan:Show()
-    Print(("Scanning %d items..."):format(#q))
+    ScanLabel()
+    Print(("Scanning %d items (about a minute). Click the button again to cancel."):format(#q))
 end
 
 local function Ready()
@@ -672,25 +974,48 @@ local function Send(itemID)
     return true
 end
 
-scan:SetScript("OnUpdate", function(self, elapsed)
+local function ScanStep(self, elapsed)
     if not AHOpen() then
-        self:Hide(); Print("Scan stopped (AH closed).")
+        StopScan("Scan stopped (AH closed).")
         return
     end
     if self.waiting then
         self.wait = self.wait + elapsed
-        if self.wait < 6 then return end
+        if self.wait < 4 then return end
         self.waiting = false            -- no answer (or nothing listed), move on
     end
-    if not Ready() then return end
+    if not Ready() then
+        -- The AH only takes one search at a time; another addon may be searching.
+        self.blocked = self.blocked + elapsed
+        if self.blocked > 15 then
+            StopScan("Scan stopped: the Auction House isn't accepting searches. Close other AH addon "
+                .. "searches (or reopen the AH) and try again.")
+        end
+        return
+    end
+    self.blocked = 0
     self.i = self.i + 1
     local itemID = self.queue[self.i]
     if not itemID then
-        self:Hide(); Print("Scan complete.")
+        local n = #self.queue
+        StopScan(("Scan complete: %d of %d items answered%s."):format(self.answered, n,
+            self.answered < n and " (the rest have no listings right now, or the AH didn't reply)" or ""))
+        if self.answered == 0 then
+            Print("No prices came back. Type /eg status and include the result if you report this.")
+        end
         return
     end
     self.current, self.wait = itemID, 0
     self.waiting = Send(itemID) and true or false
+    ScanLabel()
+end
+
+scan:SetScript("OnUpdate", function(self, elapsed)
+    local ok, err = pcall(ScanStep, self, elapsed)
+    if not ok then
+        StopScan("Scan stopped by an error: " .. tostring(err))
+        db.lastError = "scan: " .. tostring(err)
+    end
 end)
 
 local function MakeScanButton()
@@ -702,6 +1027,7 @@ local function MakeScanButton()
     b:SetText("Scan Ore/Herbs")
     b:SetScript("OnClick", StartScan)
     scan.button = b
+    ScanLabel()
 end
 
 -------------------------------------------------------------------------------
@@ -1331,7 +1657,7 @@ local function BuildSettings(panel)
     head:SetPoint("TOPLEFT", 4, 0)
     head:SetText("Display")
     Check("Minimap pins", -20, "Tiny red dots on the minimap for nodes you've gathered.",
-        function() return db.minimap end, function(v) db.minimap = v; dirty = true end)
+        function() return db.minimap end, function(v) db.minimap = v; dirty = true; UpdateWorldMap() end)
     Check("World map pins", -46, "Item icons on the world map for nodes you've gathered (same as the checkbox on the map).",
         function() return db.worldmap end, function(v) db.worldmap = v; UpdateWorldMap() end)
     Check("Gold per hour bar", -72, "The bar at the top of the screen (below AHledger's bar when it's installed).",
@@ -1598,13 +1924,12 @@ end
 -------------------------------------------------------------------------------
 -- What's new: shown once per feature release to players updating from an older version
 -------------------------------------------------------------------------------
-local NEWS_VERSION = "1.1"
+local NEWS_VERSION = "1.2"
 local NEWS = {
-    "|cffffd100EasyGather window|r - left-click the minimap button (or type /eg window). Four tabs: Sessions, Gathered items, Nodes & scarce and Settings.",
-    "|cffffd100Session history|r - a new gold per hour session starts each time you log in (/reload keeps the current one). Finished sessions are saved, so you can compare your runs.",
-    "|cffffd100Steadier gold per hour|r - the Gold/hr number is now recalculated once a minute instead of every second.",
-    "|cffffd100Gathered items|r - everything you gather, counted for this session, today and all time, with its value at current prices. Your 1.0 history was imported.",
-    "|cffffd100Settings tab|r - turn pins, the gold bar and the minimap button on or off, reset the session and clear saved data. The pins toggle moved here from the minimap button; right-click still shows or hides the gold bar.",
+    "|cffffd100Node filter on the world map|r - click the new EasyGather button in the bottom-left corner of the map and tick the herbs and ores you want to see. Types saved on the map you're viewing are listed first.",
+    "|cffffd100Same filter on the minimap|r - hidden node types disappear from the minimap dots too.",
+    "|cffffd100Out of the way|r - the map button replaces the \"My gathered nodes\" checkbox, which other addons could cover. Right-click the button to hide or show all your pins.",
+    "|cffffd100Also new since 1.1|r - the EasyGather window (left-click the minimap button or /eg window) with session history, gathered items, nodes and settings.",
 }
 local news
 
@@ -1818,6 +2143,7 @@ f:SetScript("OnEvent", function(_, event, ...)
         db.history = db.history or {}
         db.items = db.items or {}
         db.daily = db.daily or {}
+        db.hiddenItems = db.hiddenItems or {}
         if not db.legacyImported then
             -- 1.0 kept gathers per node type and exact scarce-drop counts, but not how
             -- much ore or herb each gather gave. Bring in what is exact, once.
@@ -1843,6 +2169,10 @@ f:SetScript("OnEvent", function(_, event, ...)
         MakeGPHFrame()
         lastMoney = Num(GetMoney())
         Print("loaded. Type /eg for commands.")
+        local loc = GetLocale and GetLocale()
+        if loc and loc ~= "enUS" and loc ~= "enGB" then
+            Print("Note: node tooltips only recognize English node names, so they won't show on a " .. loc .. " client yet.")
+        end
         if db.newsSeen ~= NEWS_VERSION and C_Timer and C_Timer.After then
             C_Timer.After(4, function() pcall(ShowNews) end)
         end
@@ -1927,7 +2257,7 @@ f:SetScript("OnEvent", function(_, event, ...)
 
     elseif event == "AUCTION_ITEM_LIST_UPDATE" then
         ReadLegacyResults(scan:IsShown())
-        scan.waiting = false
+        Answered(scan.current)
 
     elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
         ReadCommodityResults(...)
@@ -1968,7 +2298,7 @@ SlashCmdList.EASYGATHER = function(msg)
         StartScan()
 
     elseif cmd == "minimap" then
-        db.minimap = not db.minimap; dirty = true
+        db.minimap = not db.minimap; dirty = true; UpdateWorldMap()
         Print("Minimap pins " .. (db.minimap and "on" or "off"))
 
     elseif cmd == "map" then
@@ -1990,6 +2320,28 @@ SlashCmdList.EASYGATHER = function(msg)
 
     elseif cmd == "news" or cmd == "whatsnew" then
         ShowNews()
+
+    elseif cmd == "status" then
+        local GetMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+        local version = GetMeta and GetMeta(ADDON, "Version") or "?"
+        local _, build, _, toc = GetBuildInfo()
+        local prices, newest = 0, 0
+        for _, rec in pairs(db.prices) do
+            prices = prices + 1
+            if rec.t and rec.t > newest then newest = rec.t end
+        end
+        local nodes = 0
+        for _, list in pairs(db.nodes) do nodes = nodes + #list end
+        Print("status - copy these lines if you report a problem:")
+        print(("  EasyGather %s, client %s (%s), locale %s"):format(version, tostring(build), tostring(toc), GetLocale()))
+        print(("  Skills: Mining %s, Herbalism %s"):format(skills.Mining or "-", skills.Herbalism or "-"))
+        print(("  AH: %s API, Auctionator %s, %d saved prices%s"):format(MODERN and "modern" or "legacy",
+            (Auctionator and Auctionator.API) and "yes" or "no", prices,
+            newest > 0 and (", last scan " .. Ago(newest)) or ""))
+        print(("  Tooltips: world hook %s, errors %d"):format(
+            (TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall) and "yes" or "NO", ns.TooltipErrors()))
+        print(("  Saved nodes: %d"):format(nodes))
+        if db.lastError then print("  Last error: " .. db.lastError) end
 
     elseif cmd == "debug" then
         ns.debug = not ns.debug
@@ -2020,6 +2372,7 @@ SlashCmdList.EASYGATHER = function(msg)
         print("  /eg window  - history, gathered items, nodes and settings")
         print("  /eg news  - what's new in this version")
         print("  /eg scan  - scan AH prices for ores/herbs (AH must be open)")
+        print("  /eg status  - details to include when reporting a problem")
         print("  /eg list  - nodes saved in this zone")
         print("  /eg minimap | map  - toggle pins")
         print("  /eg gph  - show/hide the gold per hour bar")
